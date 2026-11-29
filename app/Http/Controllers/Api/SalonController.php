@@ -38,7 +38,7 @@ class SalonController extends Controller
      */
     public function index(Request $request): AnonymousResourceCollection
     {
-        $query = Salon::query()->approved();
+        $query = Salon::query()->publiclyListed();
 
         // Filter by city
         if ($request->has('city')) {
@@ -112,9 +112,9 @@ class SalonController extends Controller
      */
     public function show(Request $request, Salon $salon): SalonResource
     {
-        // Non-approved salons (pending/suspended) must not be publicly visible.
+        // Non-approved or admin-hidden salons must not be publicly visible.
         // The owner and admins may still view their own salon for management.
-        if ($salon->status !== 'approved') {
+        if ($salon->status !== 'approved' || $salon->isHiddenFromPublic()) {
             // This is a public route (no auth middleware), so resolve the viewer
             // optionally via the sanctum guard to still allow owner/admin preview.
             $viewer = $request->user() ?? auth('sanctum')->user();

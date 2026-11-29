@@ -66,7 +66,7 @@ class SalonService
     public function getNearestSalons(float $latitude, float $longitude, float $radius = 10): array
     {
         // Using Haversine formula to calculate distance
-        $salons = Salon::approved()
+        $salons = Salon::publiclyListed()
             ->selectRaw("*,
                 (6371 * acos(cos(radians(?)) * cos(radians(JSON_EXTRACT(location, '$.lat'))) *
                 cos(radians(JSON_EXTRACT(location, '$.lng')) - radians(?)) +

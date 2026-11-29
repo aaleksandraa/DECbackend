@@ -89,7 +89,7 @@ class SitemapController extends Controller
             $urls = [];
 
             // Get all unique cities from salons
-            $cities = Salon::where('status', 'approved')
+            $cities = Salon::publiclyListed()
                 ->whereNotNull('city_slug')
                 ->select('city', 'city_slug')
                 ->distinct()
@@ -173,7 +173,7 @@ class SitemapController extends Controller
         $content = Cache::remember(SitemapCache::key('salons'), 3600, function () {
             $urls = [];
 
-            $salons = Salon::where('status', 'approved')
+            $salons = Salon::publiclyListed()
                 ->whereNotNull('slug')
                 ->select('slug', 'updated_at', 'rating', 'review_count')
                 ->get();
@@ -212,7 +212,7 @@ class SitemapController extends Controller
 
             $staffMembers = Staff::whereRaw('is_active = true')
                 ->with(['salon' => function ($query) {
-                    $query->where('status', 'approved')->select('id', 'slug', 'name');
+                    $query->publiclyListed()->select('id', 'slug', 'name');
                 }])
                 ->select('id', 'name', 'salon_id', 'role', 'rating', 'review_count', 'updated_at')
                 ->get();
@@ -313,7 +313,7 @@ class SitemapController extends Controller
             ];
 
             // Get all cities for service + city combinations
-            $cities = Salon::where('status', 'approved')
+            $cities = Salon::publiclyListed()
                 ->whereNotNull('city_slug')
                 ->select('city', 'city_slug')
                 ->distinct()

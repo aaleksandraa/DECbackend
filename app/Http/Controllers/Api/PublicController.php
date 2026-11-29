@@ -98,7 +98,7 @@ class PublicController extends Controller
     public function cities(): JsonResponse
     {
         $cities = \Illuminate\Support\Facades\Cache::remember('cities.list', 1800, function () {
-            return Salon::approved()
+            return Salon::publiclyListed()
                 ->whereNotNull('city_slug')
                 ->select('city', 'city_slug', DB::raw('count(*) as salon_count'))
                 ->groupBy('city', 'city_slug')
@@ -134,6 +134,7 @@ class PublicController extends Controller
             $services = Service::query()
                 ->join('salons', 'services.salon_id', '=', 'salons.id')
                 ->where('salons.status', 'approved')
+                ->whereRaw('salons.is_hidden = false')
                 ->select(
                     'services.name',
                     'services.category',
@@ -161,6 +162,7 @@ class PublicController extends Controller
             $categories = Service::query()
                 ->join('salons', 'services.salon_id', '=', 'salons.id')
                 ->where('salons.status', 'approved')
+                ->whereRaw('salons.is_hidden = false')
                 ->select('services.category', DB::raw('COUNT(*) as service_count'))
                 ->groupBy('services.category')
                 ->orderBy('service_count', 'desc')
@@ -214,7 +216,7 @@ class PublicController extends Controller
         $location = Location::where('city_slug', $citySlug)->first();
 
         // If no location found, try to find salons with this city_slug
-        $salons = Salon::approved()
+        $salons = Salon::publiclyListed()
             ->where('city_slug', $citySlug)
             ->with(['images', 'services', 'staff'])
             ->withCount(['reviews', 'staff'])
@@ -304,7 +306,7 @@ class PublicController extends Controller
         $cacheKey = 'salon.profile.' . $slug;
 
         $data = \Illuminate\Support\Facades\Cache::remember($cacheKey, 600, function () use ($slug) {
-            $salon = Salon::approved()
+            $salon = Salon::publiclyListed()
                 ->where('slug', $slug)
                 ->with([
                     'images',
@@ -364,7 +366,7 @@ class PublicController extends Controller
             return response()->json(\Illuminate\Support\Facades\Cache::get($cacheKey));
         }
 
-        $query = Salon::approved()
+        $query = Salon::publiclyListed()
             ->with([
                 'images' => function ($q) {
                     $q->orderBy('is_primary', 'desc')->limit(3); // Only load first 3 images
@@ -889,7 +891,7 @@ class PublicController extends Controller
      */
     public function sitemap(): JsonResponse
     {
-        $salons = Salon::approved()
+        $salons = Salon::publiclyListed()
             ->select('slug', 'city_slug', 'updated_at')
             ->get()
             ->map(fn($s) => [
@@ -899,7 +901,7 @@ class PublicController extends Controller
                 'changefreq' => 'weekly',
             ]);
 
-        $cities = Salon::approved()
+        $cities = Salon::publiclyListed()
             ->select('city_slug')
             ->distinct()
             ->get()
@@ -926,11 +928,11 @@ class PublicController extends Controller
     {
         $baseUrl = config('app.frontend_url', 'https://frizerski-saloni.ba');
 
-        $salons = Salon::approved()
+        $salons = Salon::publiclyListed()
             ->select('slug', 'updated_at')
             ->get();
 
-        $cities = Salon::approved()
+        $cities = Salon::publiclyListed()
             ->select('city_slug')
             ->distinct()
             ->get();
@@ -983,7 +985,7 @@ class PublicController extends Controller
      */
     private function getAvailableCities(): array
     {
-        return Salon::approved()
+        return Salon::publiclyListed()
             ->whereNotNull('city_slug')
             ->select('city', 'city_slug')
             ->distinct()
@@ -1118,7 +1120,7 @@ class PublicController extends Controller
         try {
             switch ($type) {
                 case 'salon':
-                    $salon = Salon::where('slug', $slug)
+                    $salon = Salon::publiclyListed()->where('slug', $slug)
                         ->with(['services', 'reviews'])
                         ->firstOrFail();
                     $meta = $seoService->generateSalonMeta($salon);

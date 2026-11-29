@@ -158,6 +158,7 @@ class WidgetController extends Controller
             ->where('slug', $salonSlug)
             ->where('id', $widgetSetting->salon_id)
             ->where('status', 'approved')
+            ->whereRaw('is_hidden = false')
             ->first();
 
         if (!$salon) {

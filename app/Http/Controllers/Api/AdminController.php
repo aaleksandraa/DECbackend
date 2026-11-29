@@ -10,10 +10,12 @@ use App\Models\Appointment;
 use App\Models\Salon;
 use App\Models\User;
 use App\Models\UserConsent;
+use App\Services\CacheService;
 use App\Services\NotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -140,7 +142,16 @@ class AdminController extends Controller
             });
         }
 
+        if ($request->filled('visibility') && $request->visibility !== 'all') {
+            if ($request->visibility === 'hidden') {
+                $query->whereRaw('is_hidden = true');
+            } elseif ($request->visibility === 'visible') {
+                $query->whereRaw('(is_hidden = false OR is_hidden IS NULL)');
+            }
+        }
+
         $salons = $query->with(['owner', 'images'])
+            ->withCount('appointments')
             ->orderBy('created_at', 'desc')
             ->paginate($request->per_page ?? 15);
 
@@ -206,6 +217,52 @@ class AdminController extends Controller
         return response()->json([
             'message' => 'Salon suspended successfully',
             'salon' => new SalonResource($salon),
+        ]);
+    }
+
+    /**
+     * Hide or show a salon on public pages without changing its approval status.
+     */
+    public function setSalonVisibility(Request $request, Salon $salon): JsonResponse
+    {
+        $validated = $request->validate([
+            'is_hidden' => 'required|boolean',
+        ]);
+
+        $hidden = filter_var($validated['is_hidden'], FILTER_VALIDATE_BOOLEAN);
+        $salon->newQuery()->whereKey($salon->id)->update([
+            'is_hidden' => DB::raw($hidden ? 'true' : 'false'),
+            'updated_at' => now(),
+        ]);
+        $salon->refresh();
+
+        CacheService::invalidateSalon($salon->id, $salon->slug);
+
+        return response()->json([
+            'message' => $salon->is_hidden
+                ? 'Salon je sakriven sa javnog prikaza'
+                : 'Salon je ponovo javno vidljiv',
+            'salon' => new SalonResource($salon->fresh()),
+        ]);
+    }
+
+    /**
+     * Remove an extra or accidentally created salon from the platform.
+     */
+    public function destroySalon(Salon $salon): JsonResponse
+    {
+        $salonId = $salon->id;
+        $slug = $salon->slug;
+        $name = $salon->name;
+
+        $salon->delete();
+
+        CacheService::invalidateSalon($salonId, $slug);
+
+        return response()->json([
+            'message' => 'Salon je obrisan',
+            'salon_id' => $salonId,
+            'name' => $name,
         ]);
     }
 

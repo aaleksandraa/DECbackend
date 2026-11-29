@@ -382,6 +382,8 @@ Route::prefix('v1')->group(function () {
             Route::put('/salons/{salon}', [AdminController::class, 'updateSalon']);
             Route::put('/salons/{salon}/approve', [AdminController::class, 'approveSalon']);
             Route::put('/salons/{salon}/suspend', [AdminController::class, 'suspendSalon']);
+            Route::put('/salons/{salon}/visibility', [AdminController::class, 'setSalonVisibility']);
+            Route::delete('/salons/{salon}', [AdminController::class, 'destroySalon']);
             Route::get('/analytics', [AdminController::class, 'analytics']);
             Route::get('/social-integrations/health', [\App\Http\Controllers\Api\Admin\SocialIntegrationController::class, 'healthCheck']);
             Route::post('/social-integrations/{salon}/force-disconnect', [\App\Http\Controllers\Api\Admin\SocialIntegrationController::class, 'forceDisconnect']);
@@ -601,6 +603,8 @@ Route::middleware(['web', InjectSanctumBearerFromCookie::class, 'auth:sanctum', 
         Route::put('/salons/{salon}', [AdminController::class, 'updateSalon']);
         Route::put('/salons/{salon}/approve', [AdminController::class, 'approveSalon']);
         Route::put('/salons/{salon}/suspend', [AdminController::class, 'suspendSalon']);
+        Route::put('/salons/{salon}/visibility', [AdminController::class, 'setSalonVisibility']);
+        Route::delete('/salons/{salon}', [AdminController::class, 'destroySalon']);
         Route::get('/analytics', [AdminController::class, 'analytics']);
 
         // System settings

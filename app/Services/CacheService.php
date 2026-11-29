@@ -113,6 +113,7 @@ class CacheService
         Cache::forget("salon_dashboard_stats_{$salonId}");
         Cache::forget('homepage.categories.public');
         Cache::forget('services.popular');
+        Cache::forget('cities.list');
 
         if ($slug) {
             Cache::forget(self::salonProfileKey($slug));

@@ -48,6 +48,7 @@ class Salon extends Model
         'review_count',
         'owner_id',
         'status',
+        'is_hidden',
         'is_verified',
         'auto_confirm',
         'booking_slot_interval',
@@ -72,6 +73,7 @@ class Salon extends Model
         'amenities' => 'json',
         'social_media' => 'json',
         'meta_keywords' => 'json',
+        'is_hidden' => 'boolean',
         'is_verified' => 'boolean',
         'auto_confirm' => 'boolean',
         'email_notifications_enabled' => 'boolean',
@@ -332,6 +334,19 @@ class Salon extends Model
     public function scopeApproved($query)
     {
         return $query->where('status', 'approved');
+    }
+
+    /**
+     * Approved salons that are shown on public search, maps, and profile pages.
+     */
+    public function scopePubliclyListed($query)
+    {
+        return $query->where('status', 'approved')->whereRaw('is_hidden = false');
+    }
+
+    public function isHiddenFromPublic(): bool
+    {
+        return (bool) $this->is_hidden;
     }
 
     /**

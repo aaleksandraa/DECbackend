@@ -540,8 +540,8 @@ class SettingsController extends Controller
         }
 
         $salon = \App\Models\Salon::with(['images', 'services', 'reviews'])
+            ->publiclyListed()
             ->where('id', $featuredSalonId)
-            ->where('status', 'approved')
             ->first();
 
         if (!$salon) {

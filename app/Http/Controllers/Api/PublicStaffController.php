@@ -42,6 +42,11 @@ class PublicStaffController extends Controller
             ])
             ->firstOrFail();
 
+        $salon = $staff->salon;
+        if (!$salon || $salon->status !== 'approved' || $salon->isHiddenFromPublic()) {
+            abort(404);
+        }
+
         return response()->json([
             'staff' => new StaffResource($staff),
         ]);

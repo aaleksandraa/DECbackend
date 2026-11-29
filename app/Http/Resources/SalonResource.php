@@ -43,6 +43,8 @@ class SalonResource extends JsonResource
             'show_service_gallery' => $this->show_service_gallery,
             'category_order' => $this->category_order,
             'status' => $this->status,
+            'is_hidden' => (bool) $this->is_hidden,
+            'appointments_count' => $this->whenCounted('appointments'),
             'chatbot_enabled' => (bool) $this->chatbot_enabled,
             'social_integrations_enabled' => (bool) $this->social_integrations_enabled,
             'meta_title' => $this->meta_title,
