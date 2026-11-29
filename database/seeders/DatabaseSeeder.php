@@ -28,16 +28,18 @@ class DatabaseSeeder extends Seeder
 
 
 
-          // Create admin user (idempotent)
-        User::updateOrCreate(
-            ['email' => 'admin@salonbooking.ba'],
-            [
-                'name' => 'Admin User',
-                'password' => Hash::make('password'),
-                'role' => 'admin',
-                'email_verified_at' => now(),
-            ]
-        );
+          // Create admin user (local/testing only — never in production)
+        if (app()->environment('local', 'testing')) {
+            User::updateOrCreate(
+                ['email' => 'admin@salonbooking.ba'],
+                [
+                    'name' => 'Admin User',
+                    'password' => Hash::make(env('SEED_ADMIN_PASSWORD', 'password')),
+                    'role' => 'admin',
+                    'email_verified_at' => now(),
+                ]
+            );
+        }
 
         // Create salon owner (idempotent)
         $salonOwner = User::updateOrCreate(

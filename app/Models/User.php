@@ -31,6 +31,7 @@ class User extends Authenticatable implements MustVerifyEmail
         'avatar',
         'is_guest',
         'created_via',
+        'notification_preferences',
     ];
 
     /*
@@ -60,6 +61,7 @@ class User extends Authenticatable implements MustVerifyEmail
         'email_verified_at' => 'datetime',
         'password' => 'hashed',
         'is_guest' => 'boolean', // Keep cast for reading from database
+        'notification_preferences' => 'array',
     ];
 
     /**
@@ -108,6 +110,39 @@ class User extends Authenticatable implements MustVerifyEmail
     public function notifications(): HasMany
     {
         return $this->hasMany(Notification::class, 'recipient_id');
+    }
+
+    public function deviceTokens(): HasMany
+    {
+        return $this->hasMany(DeviceToken::class);
+    }
+
+    public function notificationPreferenceSettings(): array
+    {
+        $defaults = [
+            'push_reminders' => true,
+            'email_reminders' => true,
+            'appointment_updates' => true,
+        ];
+
+        $stored = is_array($this->notification_preferences) ? $this->notification_preferences : [];
+
+        return array_merge($defaults, array_intersect_key($stored, $defaults));
+    }
+
+    public function wantsPushReminders(): bool
+    {
+        return (bool) ($this->notificationPreferenceSettings()['push_reminders'] ?? true);
+    }
+
+    public function wantsEmailReminders(): bool
+    {
+        return (bool) ($this->notificationPreferenceSettings()['email_reminders'] ?? true);
+    }
+
+    public function wantsAppointmentUpdatePush(): bool
+    {
+        return (bool) ($this->notificationPreferenceSettings()['appointment_updates'] ?? true);
     }
 
     /**

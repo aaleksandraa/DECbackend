@@ -9,6 +9,7 @@ use App\Http\Resources\SalonResource;
 use App\Models\Salon;
 use App\Models\SalonImage;
 use App\Services\CacheService;
+use App\Services\ImageOptimizationService;
 use App\Services\SalonService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -20,11 +21,16 @@ class SalonController extends Controller
 {
     protected $salonService;
     protected $cacheService;
+    protected ImageOptimizationService $imageOptimizationService;
 
-    public function __construct(SalonService $salonService, CacheService $cacheService)
-    {
+    public function __construct(
+        SalonService $salonService,
+        CacheService $cacheService,
+        ImageOptimizationService $imageOptimizationService,
+    ) {
         $this->salonService = $salonService;
         $this->cacheService = $cacheService;
+        $this->imageOptimizationService = $imageOptimizationService;
     }
 
     /**
@@ -184,7 +190,11 @@ class SalonController extends Controller
                 $images = [$images];
             }
 
-            // Validate each image
+            $request->validate([
+                'images' => 'required|array|max:10',
+                'images.*' => 'image|mimes:jpeg,png,jpg,webp|max:5120',
+            ]);
+
             foreach ($images as $index => $image) {
                 if (!$image->isValid()) {
                     return response()->json([
@@ -193,20 +203,10 @@ class SalonController extends Controller
                     ], 422);
                 }
 
-                // Check file size (5MB max)
                 if ($image->getSize() > 5 * 1024 * 1024) {
                     return response()->json([
                         'success' => false,
                         'message' => 'Slika ' . $image->getClientOriginalName() . ' je prevelika. Maksimalna veličina je 5MB.',
-                    ], 422);
-                }
-
-                // Check mime type
-                $allowedMimes = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'];
-                if (!in_array($image->getMimeType(), $allowedMimes)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Slika ' . $image->getClientOriginalName() . ' mora biti u formatu: jpeg, png, jpg ili webp.',
                     ], 422);
                 }
             }
@@ -220,13 +220,18 @@ class SalonController extends Controller
             }
 
             $uploadedImages = [];
+            $existingCount = $salon->images()->count();
 
-            foreach ($images as $image) {
-                $path = $image->store('salons/' . $salon->id, 'public');
+            foreach ($images as $index => $image) {
+                $stored = $this->imageOptimizationService->storeOptimized(
+                    $image,
+                    'salons/' . $salon->id,
+                    'public'
+                );
+                $path = $stored['path'];
 
-                // PostgreSQL requires explicit boolean casting - use raw SQL
-                $isPrimary = $salon->images()->count() === 0;
-                $order = $salon->images()->count() + 1;
+                $isPrimary = ($existingCount + $index) === 0;
+                $order = $existingCount + $index + 1;
 
                 // Insert with raw SQL to handle PostgreSQL boolean type
                 $imageId = \DB::table('salon_images')->insertGetId([

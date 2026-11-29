@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 class Appointment extends Model
@@ -97,18 +98,80 @@ class Appointment extends Model
      * Get all services for this appointment (for multi-service appointments).
      * Returns collection of Service models.
      */
-    public function services()
+    public function services(): Collection
     {
-        if ($this->service_ids && is_array($this->service_ids)) {
-            return Service::whereIn('id', $this->service_ids)->get();
+        if ($this->relationLoaded('resolvedServices')) {
+            return $this->getRelation('resolvedServices');
         }
 
-        // Fallback to single service
+        if ($this->service_ids && is_array($this->service_ids)) {
+            $services = Service::whereIn('id', $this->service_ids)->get();
+
+            if ($this->service_ids) {
+                $order = array_flip($this->service_ids);
+                $services = $services->sortBy(fn ($service) => $order[$service->id] ?? PHP_INT_MAX)->values();
+            }
+
+            return $services;
+        }
+
         if ($this->service_id) {
-            return collect([$this->service]);
+            if ($this->relationLoaded('service') && $this->service) {
+                return collect([$this->service]);
+            }
+
+            return Service::where('id', $this->service_id)->get();
         }
 
         return collect([]);
+    }
+
+    /**
+     * Batch-preload services for a collection of appointments (avoids N+1 in resources).
+     *
+     * @param  iterable<Appointment>  $appointments
+     */
+    public static function preloadServicesForCollection(iterable $appointments): void
+    {
+        $items = collect($appointments);
+        if ($items->isEmpty()) {
+            return;
+        }
+
+        $allIds = [];
+        foreach ($items as $appointment) {
+            if ($appointment->service_ids && is_array($appointment->service_ids)) {
+                $allIds = array_merge($allIds, $appointment->service_ids);
+            } elseif ($appointment->service_id) {
+                $allIds[] = $appointment->service_id;
+            }
+        }
+
+        $allIds = array_values(array_unique(array_filter($allIds)));
+        $servicesById = empty($allIds)
+            ? collect()
+            : Service::whereIn('id', $allIds)->get()->keyBy('id');
+
+        foreach ($items as $appointment) {
+            if ($appointment->service_ids && is_array($appointment->service_ids)) {
+                $order = array_flip($appointment->service_ids);
+                $resolved = collect($appointment->service_ids)
+                    ->map(fn ($id) => $servicesById->get($id))
+                    ->filter()
+                    ->sortBy(fn ($service) => $order[$service->id] ?? PHP_INT_MAX)
+                    ->values();
+            } elseif ($appointment->service_id) {
+                if ($appointment->relationLoaded('service') && $appointment->service) {
+                    $resolved = collect([$appointment->service]);
+                } else {
+                    $resolved = collect([$servicesById->get($appointment->service_id)])->filter()->values();
+                }
+            } else {
+                $resolved = collect();
+            }
+
+            $appointment->setRelation('resolvedServices', $resolved);
+        }
     }
 
     /**
@@ -217,7 +280,7 @@ class Appointment extends Model
      */
     public function canBeMarkedAsNoShow(): bool
     {
-        if ($this->status !== 'confirmed') {
+        if (!in_array($this->status, ['confirmed', 'in_progress'], true)) {
             return false;
         }
 

@@ -15,6 +15,9 @@ class CacheService
     const REVIEWS_TTL = 300;         // 5 minuta
     const STAFF_TTL = 600;           // 10 minuta
 
+    public const SEARCH_VERSION_KEY = 'cache.search_version';
+    public const SITEMAP_VERSION_KEY = 'cache.sitemap_version';
+
     /**
      * Generate cache key for salon list
      */
@@ -56,32 +59,102 @@ class CacheService
     }
 
     /**
-     * Invalidate all salon-related cache
+     * Current search cache version (included in public search cache keys).
+     */
+    public static function searchCacheVersion(): int
+    {
+        return (int) Cache::get(self::SEARCH_VERSION_KEY, 1);
+    }
+
+    /**
+     * Current sitemap cache version.
+     */
+    public static function sitemapCacheVersion(): int
+    {
+        return (int) Cache::get(self::SITEMAP_VERSION_KEY, 1);
+    }
+
+    /**
+     * Bump search cache version so new search keys miss stale entries.
+     */
+    public static function bumpSearchCacheVersion(): void
+    {
+        if (!Cache::has(self::SEARCH_VERSION_KEY)) {
+            Cache::forever(self::SEARCH_VERSION_KEY, 2);
+
+            return;
+        }
+
+        Cache::increment(self::SEARCH_VERSION_KEY);
+    }
+
+    /**
+     * Bump sitemap cache version.
+     */
+    public static function bumpSitemapCacheVersion(): void
+    {
+        if (!Cache::has(self::SITEMAP_VERSION_KEY)) {
+            Cache::forever(self::SITEMAP_VERSION_KEY, 2);
+
+            return;
+        }
+
+        Cache::increment(self::SITEMAP_VERSION_KEY);
+    }
+
+    /**
+     * Invalidate all salon-related cache without flushing the entire store.
      */
     public static function invalidateSalon(int $salonId, ?string $slug = null): void
     {
-        // Invalidate specific salon caches
         Cache::forget(self::salonServicesKey($salonId));
         Cache::forget(self::salonReviewsKey($salonId));
         Cache::forget(self::salonStaffKey($salonId));
+        Cache::forget("salon_dashboard_stats_{$salonId}");
+        Cache::forget('homepage.categories.public');
+        Cache::forget('services.popular');
 
         if ($slug) {
             Cache::forget(self::salonProfileKey($slug));
         }
 
-        // Invalidate salon list cache (all variations)
-        // Note: In production, consider using cache tags for better invalidation
-        Cache::flush(); // Temporary solution - use tags in production
+        self::forgetSalonAnalyticsKeys($salonId);
+        self::invalidateSalonList();
+        self::bumpSitemapCacheVersion();
     }
 
     /**
-     * Invalidate salon list cache
+     * Invalidate salon list / search caches.
      */
     public static function invalidateSalonList(): void
     {
-        // In production, use cache tags to invalidate only salon list caches
-        // For now, we'll use a simple approach
-        Cache::tags(['salons'])->flush();
+        self::bumpSearchCacheVersion();
+
+        if (self::supportsTags()) {
+            Cache::tags(['salons'])->flush();
+        }
+    }
+
+    /**
+     * Forget dashboard analytics keys for a salon (pattern-based keys use version suffix).
+     */
+    private static function forgetSalonAnalyticsKeys(int $salonId): void
+    {
+        // Analytics keys embed salon id; bumping search version handles public search.
+        // Dashboard analytics keys include dynamic version from DB — clear common prefixes.
+        for ($version = 0; $version <= 20; $version++) {
+            foreach (['week', 'month', 'year', 'all'] as $period) {
+                Cache::forget("salon_analytics_l1_{$salonId}_v{$version}_{$period}");
+                Cache::forget("salon_analytics_l2_{$salonId}_v{$version}_{$period}");
+            }
+        }
+    }
+
+    private static function supportsTags(): bool
+    {
+        $store = config('cache.default');
+
+        return in_array($store, ['redis', 'memcached', 'dynamodb'], true);
     }
 
     /**
@@ -101,7 +174,7 @@ class CacheService
     }
 
     /**
-     * Flush all cache
+     * Flush all cache (admin use only).
      */
     public static function flush(): void
     {

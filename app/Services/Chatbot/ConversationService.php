@@ -8,6 +8,8 @@ use App\Models\Salon;
 use App\Models\Service;
 use App\Models\Appointment;
 use App\Models\Staff;
+use App\Support\PhoneValidator;
+use App\Jobs\SendPushNotification;
 use App\Services\AppointmentService;
 use App\Services\BookingService;
 use Illuminate\Support\Facades\DB;
@@ -20,6 +22,7 @@ class ConversationService
         private OpenAIService $openAI,
         private BookingService $booking,
         private AppointmentService $appointmentService,
+        private ChatbotRateLimiter $rateLimiter,
     ) {}
 
     /**
@@ -49,8 +52,44 @@ class ConversationService
             ];
         }
 
+        if ($this->rateLimiter->tooManyMessages($salon->id)) {
+            Log::warning('Chatbot message rate limit exceeded', [
+                'salon_id' => $salon->id,
+            ]);
+
+            return [
+                'conversation_id' => null,
+                'response_text' => 'Primili smo vise poruka u kratkom vremenu. Pokusajte ponovo za minut.',
+                'requires_human' => false,
+                'action' => 'rate_limited',
+                'meta' => [
+                    'reason' => 'message_rate_limit',
+                ],
+            ];
+        }
+
+        $this->rateLimiter->hitMessage($salon->id);
+
         // 1. Get or create conversation (outside transaction)
         $conversation = $this->getOrCreateConversation($salon, $threadId, $senderPsid, $metaPayload);
+
+        // 1.5 Sticky human handoff: stop AI once escalated until staff takes over.
+        if ($conversation->requires_human && !$conversation->hasTakenOverByHuman()) {
+            $this->storeInboundMessage($conversation, $messageText, $metaPayload);
+            $conversation->incrementMessageCount();
+
+            return [
+                'conversation_id' => $conversation->id,
+                'response_text' => 'Hvala na poruci! Nas tim ce vam se javiti uskoro.',
+                'requires_human' => true,
+                'action' => 'human_takeover',
+                'meta' => [
+                    'intent' => $conversation->intent,
+                    'confidence' => $conversation->confidence,
+                    'state' => $conversation->state,
+                ],
+            ];
+        }
 
         // 2. Store inbound message (quick write)
         $inboundMessage = $this->storeInboundMessage($conversation, $messageText, $metaPayload);
@@ -63,6 +102,22 @@ class ConversationService
             && !$conversation->appointment_id
             && $this->isConfirmationMessage($messageText)
         ) {
+            if (!config('chatbot.features.auto_booking', true)) {
+                $responseText = 'Automatsko zakazivanje trenutno nije aktivno. Nas tim ce vam se javiti uskoro.';
+                $conversation->update(['requires_human' => true]);
+                $this->storeOutboundMessage($conversation, $responseText, 'booking_disabled');
+                $conversation->incrementMessageCount();
+                $conversation->update(['last_bot_response_at' => now()]);
+
+                return [
+                    'conversation_id' => $conversation->id,
+                    'response_text' => $responseText,
+                    'requires_human' => true,
+                    'action' => 'booking_disabled',
+                    'booking_created' => false,
+                ];
+            }
+
             try {
                 $bookingResult = $this->createBooking($conversation);
                 $responseText = 'Termin je uspjesno zakazan! Vidimo se '
@@ -94,8 +149,15 @@ class ConversationService
                     'error' => $e->getMessage(),
                 ]);
 
-                $responseText = 'Doslo je do greske pri kreiranju termina. Molimo vas kontaktirajte nas direktno.';
-                $conversation->update(['requires_human' => true]);
+                $responseText = str_contains($e->getMessage(), 'no longer available')
+                    ? 'Izvinite, odabrani termin vise nije dostupan. Molimo posaljite novi datum i vrijeme.'
+                    : 'Doslo je do greske pri kreiranju termina. Molimo vas kontaktirajte nas direktno.';
+                $conversation->update([
+                    'requires_human' => !str_contains($e->getMessage(), 'no longer available'),
+                    'state' => str_contains($e->getMessage(), 'no longer available')
+                        ? ChatbotConversation::STATE_COLLECTING_DATETIME
+                        : $conversation->state,
+                ]);
                 $this->storeOutboundMessage($conversation, $responseText, 'booking_failed');
                 $conversation->incrementMessageCount();
                 $conversation->update(['last_bot_response_at' => now()]);
@@ -119,12 +181,35 @@ class ConversationService
         // 3. Build context for AI
         $context = $this->buildContext($conversation, $salon);
 
+        if ($this->rateLimiter->tooManyAiCalls($salon->id)) {
+            Log::warning('Chatbot AI rate limit exceeded', [
+                'salon_id' => $salon->id,
+                'conversation_id' => $conversation->id,
+            ]);
+
+            $responseText = 'Trenutno imamo povecan promet poruka. Molimo pokusajte ponovo za minut.';
+            $this->storeOutboundMessage($conversation, $responseText, 'rate_limited');
+            $conversation->incrementMessageCount();
+            $conversation->update(['last_bot_response_at' => now()]);
+
+            return [
+                'conversation_id' => $conversation->id,
+                'response_text' => $responseText,
+                'action' => 'rate_limited',
+                'requires_human' => false,
+                'booking_created' => false,
+            ];
+        }
+
+        $this->rateLimiter->hitAiCall($salon->id);
+
         // 4. Analyze message with AI (OUTSIDE transaction - can take 1-3s)
         $analysis = $this->openAI->analyzeMessage($messageText, $context);
 
         // 5. Check if human takeover is needed
         if ($this->shouldRequireHuman($analysis, $conversation, $messageText)) {
             $conversation->update(['requires_human' => true]);
+            $this->notifySalonOwnerOfEscalation($salon, $conversation);
             Log::info('Human takeover triggered', [
                 'conversation_id' => $conversation->id,
                 'reason' => 'low_confidence_or_explicit_request',
@@ -346,7 +431,7 @@ class ConversationService
 
     private function sanitizeEntities(array $entities): array
     {
-        return collect($entities)
+        $filtered = collect($entities)
             ->filter(fn($value) => $value !== null && $value !== '')
             ->only([
                 'service',
@@ -358,6 +443,73 @@ class ConversationService
                 'client_email',
             ])
             ->toArray();
+
+        if (isset($filtered['time'])) {
+            $normalizedTime = $this->normalizeChatbotTime((string) $filtered['time']);
+            if ($normalizedTime) {
+                $filtered['time'] = $normalizedTime;
+            }
+        }
+
+        if (isset($filtered['client_phone'])) {
+            $normalizedPhone = PhoneValidator::normalize((string) $filtered['client_phone']);
+            if ($normalizedPhone && PhoneValidator::isValid($normalizedPhone)) {
+                $filtered['client_phone'] = $normalizedPhone;
+            } else {
+                unset($filtered['client_phone']);
+            }
+        }
+
+        return $filtered;
+    }
+
+    private function normalizeChatbotTime(?string $time): ?string
+    {
+        if (!$time) {
+            return null;
+        }
+
+        $time = trim(mb_strtolower($time));
+
+        if (preg_match('/^(\d{1,2}):(\d{2})$/', $time, $matches)) {
+            return sprintf('%02d:%02d', (int) $matches[1], (int) $matches[2]);
+        }
+
+        if (preg_match('/^(\d{1,2})\.(\d{2})$/', $time, $matches)) {
+            return sprintf('%02d:%02d', (int) $matches[1], (int) $matches[2]);
+        }
+
+        if (preg_match('/^(\d{1,2})\s*h(?:\s|$|\.)/', $time, $matches) || preg_match('/^(\d{1,2})h$/', $time, $matches)) {
+            return sprintf('%02d:00', (int) $matches[1]);
+        }
+
+        if (preg_match('/^(\d{1,2})$/', $time, $matches)) {
+            $hour = (int) $matches[1];
+            if ($hour >= 0 && $hour <= 23) {
+                return sprintf('%02d:00', $hour);
+            }
+        }
+
+        $relativeTimes = [
+            'popodne' => '14:00',
+            'ujutro' => '09:00',
+            'jutro' => '09:00',
+            'vecer' => '17:00',
+            'veče' => '17:00',
+            'podne' => '12:00',
+        ];
+
+        foreach ($relativeTimes as $keyword => $mappedTime) {
+            if (str_contains($time, $keyword)) {
+                return $mappedTime;
+            }
+        }
+
+        try {
+            return $this->booking->normalizeTime($time);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
     }
 
     private function determineNewState(ChatbotConversation $conversation, array $analysis): string
@@ -752,16 +904,26 @@ class ConversationService
     private function isConfirmationMessage(string $text): bool
     {
         $text = mb_strtolower(trim($text));
+        $text = preg_replace('/[^\p{L}\p{N}\s]/u', '', $text) ?? $text;
+        $text = preg_replace('/\s+/u', ' ', trim($text)) ?? trim($text);
 
-        $confirmations = ['da', 'yes', 'potvrdjujem', 'potvrdujem', 'potvrđujem', 'potvrdi', 'ok', 'u redu', 'vazi', 'važi', 'ajde'];
+        $confirmations = [
+            'da',
+            'yes',
+            'potvrdjujem',
+            'potvrdujem',
+            'potvrdi',
+            'ok',
+            'u redu',
+            'vazi',
+            'važi',
+            'ajde',
+            'moze',
+            'može',
+            'potvrđujem',
+        ];
 
-        foreach ($confirmations as $word) {
-            if (str_contains($text, $word)) {
-                return true;
-            }
-        }
-
-        return false;
+        return in_array($text, $confirmations, true);
     }
 
     /**
@@ -774,14 +936,32 @@ class ConversationService
         // Extract all required data from context
         $serviceId = $this->resolveServiceId($conversation->getContextValue('service'), $salon);
         $date = $this->normalizeDate($conversation->getContextValue('date'));
-        $time = $conversation->getContextValue('time');
+        $time = $this->normalizeChatbotTime($conversation->getContextValue('time'));
         $staffId = $this->resolveStaffId($conversation->getContextValue('staff'), $salon);
         $clientName = $conversation->getContextValue('client_name');
         $clientPhone = $conversation->getContextValue('client_phone');
 
+        if ($time) {
+            $conversation->setContextValue('time', $time);
+        }
+
         // Validate
         if (!$serviceId || !$date || !$time || !$clientName || !$clientPhone) {
             throw new \Exception('Missing required booking data');
+        }
+
+        if (!PhoneValidator::isValid($clientPhone)) {
+            throw new \InvalidArgumentException('client_phone is not in a valid format');
+        }
+
+        $normalizedPhone = PhoneValidator::normalize($clientPhone);
+        if ($normalizedPhone) {
+            $clientPhone = $normalizedPhone;
+            $conversation->setContextValue('client_phone', $normalizedPhone);
+        }
+
+        if (!$this->booking->isSlotAvailable($salon->id, $serviceId, $date, $time, $staffId)) {
+            throw new \RuntimeException('Selected time slot is no longer available');
         }
 
         // Use EXISTING public booking endpoint logic
@@ -816,5 +996,24 @@ class ConversationService
             'success' => true,
             'appointment' => $appointment,
         ];
+    }
+
+    private function notifySalonOwnerOfEscalation(Salon $salon, ChatbotConversation $conversation): void
+    {
+        $owner = $salon->owner;
+        if (!$owner) {
+            return;
+        }
+
+        SendPushNotification::dispatch(
+            $owner->id,
+            'Potrebna intervencija na DM',
+            'Korisnik na ' . $conversation->platform . ' trazi pomoc tima.',
+            [
+                'type' => 'chatbot_human_escalation',
+                'conversation_id' => $conversation->id,
+                'salon_id' => $salon->id,
+            ]
+        );
     }
 }

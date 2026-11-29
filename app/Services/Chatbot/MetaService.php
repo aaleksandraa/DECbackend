@@ -95,7 +95,7 @@ class MetaService
     {
         $url = "{$this->graphApiUrl}/oauth/access_token";
 
-        $response = Http::get($url, [
+        $response = Http::timeout(15)->get($url, [
             'grant_type' => 'fb_exchange_token',
             'client_id' => config('chatbot.meta.app_id'),
             'client_secret' => config('chatbot.meta.app_secret'),
@@ -111,6 +111,40 @@ class MetaService
         }
 
         throw new \Exception('Token exchange failed: ' . $response->body());
+    }
+
+    /**
+     * Refresh a long-lived user or Instagram token before it expires.
+     */
+    public function refreshLongLivedToken(string $accessToken): array
+    {
+        return $this->exchangeToken($accessToken);
+    }
+
+    /**
+     * Best-effort revoke for Instagram-only integrations.
+     */
+    public function revokeInstagramPermissions(string $accessToken): bool
+    {
+        $revokeUrl = config('chatbot.meta.instagram_only.revoke_url');
+
+        if (!filled($revokeUrl)) {
+            return false;
+        }
+
+        try {
+            $response = Http::timeout(10)
+                ->withToken($accessToken)
+                ->delete((string) $revokeUrl);
+
+            return $response->successful();
+        } catch (\Exception $e) {
+            Log::warning('Instagram permission revoke failed', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 
     /**
@@ -188,5 +222,26 @@ class MetaService
         ]);
 
         return $response->successful();
+    }
+
+    /**
+     * Unsubscribe app from page webhooks.
+     */
+    public function unsubscribeApp(string $pageId, string $accessToken): bool
+    {
+        $url = "{$this->graphApiUrl}/{$pageId}/subscribed_apps";
+
+        try {
+            $response = Http::timeout(10)->withToken($accessToken)->delete($url);
+
+            return $response->successful();
+        } catch (\Exception $e) {
+            Log::warning('Meta unsubscribe failed', [
+                'page_id' => $pageId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 }

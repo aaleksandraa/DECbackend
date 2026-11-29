@@ -10,10 +10,13 @@ use App\Http\Controllers\Api\CalendarFeedController;
 use App\Http\Controllers\Api\ChatbotController;
 use App\Http\Controllers\Api\ClientController;
 use App\Http\Controllers\Api\DashboardController;
+use App\Http\Controllers\Api\DeviceTokenController;
+use App\Http\Controllers\Api\UserNotificationPreferenceController;
 use App\Http\Controllers\Api\FavoriteController;
 use App\Http\Controllers\Api\HomepageCategoryController;
 use App\Http\Controllers\Api\JobAdController;
 use App\Http\Controllers\Api\LocationController;
+use App\Http\Controllers\Api\MetaDataDeletionController;
 use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\PublicController;
 use App\Http\Controllers\Api\ReviewController;
@@ -37,9 +40,19 @@ Route::prefix('v1')->group(function () {
     // Public auth routes - more reasonable rate limiting for login
     // Using web middleware to ensure session is available for Sanctum
     Route::middleware(['web'])->group(function () {
-        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:60,1');
-        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:60,1');
+        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle.custom:register,10,1');
+        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle.custom:login,15,1');
+        Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])
+            ->middleware('throttle.custom:forgot-password,10,1');
+        Route::post('/reset-password', [AuthController::class, 'resetPassword'])
+            ->middleware('throttle.custom:reset-password,15,1');
+        Route::post('/email/resend', [AuthController::class, 'resendVerificationEmail'])
+            ->middleware(['throttle.custom:email-resend,10,1'])
+            ->withoutMiddleware(['auth:sanctum']);
     });
+
+    Route::post('/auth/token-login', [AuthController::class, 'tokenLogin'])
+        ->middleware('throttle.custom:login,15,1');
 
     // Email verification routes (public - user clicks link from email)
     // Using higher rate limit as browsers may prefetch links
@@ -47,17 +60,6 @@ Route::prefix('v1')->group(function () {
         ->middleware(['signed', 'throttle:60,1'])
         ->name('verification.verify');
 
-    // Resend verification email (public - for users who can't login)
-    // Note: This route MUST be accessible without authentication
-    Route::post('/email/resend', [AuthController::class, 'resendVerificationEmail'])
-        ->middleware(['throttle:6,1'])
-        ->withoutMiddleware(['auth:sanctum']); // Explicitly allow unauthenticated access
-
-    // Password reset routes (public)
-    Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])
-        ->middleware('throttle:6,1');
-    Route::post('/reset-password', [AuthController::class, 'resetPassword'])
-        ->middleware('throttle:6,1');
 
     // =============================================
     // CHATBOT API
@@ -71,6 +73,12 @@ Route::prefix('v1')->group(function () {
         Route::post('/message', [ChatbotController::class, 'processMessage'])
             ->middleware('throttle:60,1');
     });
+
+    Route::post('/meta/data-deletion', [MetaDataDeletionController::class, 'store'])
+        ->middleware('throttle:30,1');
+    Route::get('/meta/data-deletion/{code}', [MetaDataDeletionController::class, 'show'])
+        ->where('code', '[A-Za-z0-9]+')
+        ->middleware('throttle:60,1');
 
     // =============================================
     // PUBLIC ROUTES - No authentication required
@@ -192,6 +200,10 @@ Route::prefix('v1')->group(function () {
         Route::put('/user/profile', [AuthController::class, 'updateProfile']);
         Route::put('/user/password', [AuthController::class, 'changePassword']);
         Route::post('/user/avatar', [AuthController::class, 'uploadAvatar']);
+        Route::get('/user/notification-preferences', [UserNotificationPreferenceController::class, 'show']);
+        Route::put('/user/notification-preferences', [UserNotificationPreferenceController::class, 'update']);
+        Route::post('/device-tokens', [DeviceTokenController::class, 'store']);
+        Route::delete('/device-tokens/{token}', [DeviceTokenController::class, 'destroy'])->where('token', '.*');
         // Note: /email/resend is defined as public route above (line 43)
         Route::get('/user/favorites', [FavoriteController::class, 'index']);
         Route::post('/user/favorites/{salon}', [FavoriteController::class, 'store']);
@@ -341,6 +353,12 @@ Route::prefix('v1')->group(function () {
             Route::post('/disconnect', [\App\Http\Controllers\Api\Admin\SocialIntegrationController::class, 'disconnect']);
         });
 
+        Route::prefix('admin/chatbot/conversations')->group(function () {
+            Route::get('/', [\App\Http\Controllers\Api\Admin\ChatbotConversationController::class, 'index']);
+            Route::get('/{conversation}', [\App\Http\Controllers\Api\Admin\ChatbotConversationController::class, 'show']);
+            Route::post('/{conversation}/takeover', [\App\Http\Controllers\Api\Admin\ChatbotConversationController::class, 'takeover']);
+        });
+
         // Widget management (admin only)
         Route::middleware('admin')->prefix('admin/widget')->group(function () {
             Route::get('/', [\App\Http\Controllers\Api\AdminWidgetController::class, 'index']);
@@ -460,8 +478,8 @@ Route::prefix('v1')->group(function () {
 // These will be deprecated in future versions
 // Using web middleware to ensure session is available for Sanctum
 Route::middleware(['web'])->group(function () {
-    Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:60,1');
-    Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:60,1');
+    Route::post('/register', [AuthController::class, 'register'])->middleware('throttle.custom:register,10,1');
+    Route::post('/login', [AuthController::class, 'login'])->middleware('throttle.custom:login,15,1');
 });
 
 Route::middleware('throttle:120,1')->group(function () {

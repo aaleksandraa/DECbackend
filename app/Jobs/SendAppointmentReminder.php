@@ -49,6 +49,9 @@ class SendAppointmentReminder implements ShouldQueue
             // Send in-app notification (only for registered users)
             $notificationService->sendAppointmentReminderNotification($this->appointment);
 
+            // Send push reminder for registered users with push enabled
+            $notificationService->sendAppointmentReminderPush($this->appointment, $this->reminderType);
+
             // Determine email address - registered user or guest
             $emailAddress = null;
             $clientName = null;
@@ -64,7 +67,7 @@ class SendAppointmentReminder implements ShouldQueue
             }
 
             // Send email reminder if we have an email address
-            if ($emailAddress) {
+            if ($emailAddress && (!$this->appointment->client || $this->appointment->client->wantsEmailReminders())) {
                 \Illuminate\Support\Facades\Mail::to($emailAddress)
                     ->send(new \App\Mail\AppointmentReminderMail($this->appointment, $this->reminderType));
 

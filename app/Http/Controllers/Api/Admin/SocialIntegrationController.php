@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Admin;
 
+use App\Http\Controllers\Api\Admin\Concerns\ResolvesSalonOwner;
 use App\Http\Controllers\Controller;
 use App\Models\Salon;
 use App\Models\SocialIntegration;
@@ -9,6 +10,7 @@ use App\Services\Chatbot\MetaService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -17,6 +19,8 @@ use Illuminate\Support\Carbon;
 
 class SocialIntegrationController extends Controller
 {
+    use ResolvesSalonOwner;
+
     private const PENDING_PAGE_SELECTION_KEY = 'pending_social_page_selection';
     private const PENDING_PAGE_SELECTION_TTL_SECONDS = 600;
     private const MODE_FACEBOOK_PAGE = 'facebook_page';
@@ -91,9 +95,13 @@ class SocialIntegrationController extends Controller
     public function connect(Request $request)
     {
         $user = Auth::user();
-        $salon = $this->resolveSalonForUser($user);
+        $salon = $this->resolveSalonOwner($user);
 
         if (!$salon) {
+            if ($user && method_exists($user, 'isStaff') && $user->isStaff()) {
+                return redirect($this->integrationRedirectUrl('salon_owner_required'));
+            }
+
             return redirect($this->integrationRedirectUrl('error_no_salon'));
         }
 
@@ -185,7 +193,12 @@ class SocialIntegrationController extends Controller
         }
 
         $currentUser = Auth::user();
-        if (!$currentUser || (int) $currentUser->id !== (int) $stateData['user_id']) {
+        if (
+            !$currentUser
+            || (int) $currentUser->id !== (int) $stateData['user_id']
+            || !method_exists($currentUser, 'isSalonOwner')
+            || !$currentUser->isSalonOwner()
+        ) {
             Log::warning('OAuth callback user mismatch', [
                 'state_user_id' => $stateData['user_id'] ?? null,
                 'auth_user_id' => $currentUser?->id,
@@ -260,14 +273,13 @@ class SocialIntegrationController extends Controller
             }
 
             if (count($normalizedPages) > 1) {
-                Session::put(self::PENDING_PAGE_SELECTION_KEY, [
-                    'salon_id' => (int) $salon->id,
-                    'user_id' => (int) $stateData['user_id'],
-                    'meta_user_id' => $tokenData['user_id'] ?? null,
-                    'token_expires_in' => isset($longLivedUserToken['expires_in']) ? (int) $longLivedUserToken['expires_in'] : null,
-                    'created_at' => now()->toIso8601String(),
-                    'pages' => $normalizedPages,
-                ]);
+                $this->storePendingPageSelection(
+                    (int) $salon->id,
+                    (int) $stateData['user_id'],
+                    $tokenData['user_id'] ?? null,
+                    isset($longLivedUserToken['expires_in']) ? (int) $longLivedUserToken['expires_in'] : null,
+                    $normalizedPages
+                );
 
                 Log::info('Multiple pages available, waiting for explicit selection', [
                     'salon_id' => $salon->id,
@@ -285,7 +297,7 @@ class SocialIntegrationController extends Controller
                 $normalizedPages[0]
             );
 
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection((int) $salon->id, (int) $stateData['user_id']);
 
             Log::info('Social integration created', [
                 'salon_id' => $salon->id,
@@ -316,10 +328,10 @@ class SocialIntegrationController extends Controller
     public function pendingPages(Request $request): JsonResponse
     {
         $user = Auth::user();
-        $salon = $this->resolveSalonForUser($user);
+        $salon = $this->resolveSalonOwner($user);
 
         if (!$salon) {
-            return response()->json(['error' => 'No salon found'], 404);
+            return $this->salonOwnerForbiddenResponse();
         }
 
         if (!$salon->social_integrations_enabled) {
@@ -368,9 +380,9 @@ class SocialIntegrationController extends Controller
         ]);
 
         $user = Auth::user();
-        $salon = $this->resolveSalonForUser($user);
+        $salon = $this->resolveSalonOwner($user);
         if (!$salon) {
-            return response()->json(['error' => 'No salon found'], 404);
+            return $this->salonOwnerForbiddenResponse();
         }
 
         if (!$salon->social_integrations_enabled) {
@@ -404,7 +416,7 @@ class SocialIntegrationController extends Controller
                 $selectedPage
             );
 
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection((int) $salon->id, (int) $user->id);
 
             Log::info('Social integration finalized after page selection', [
                 'salon_id' => $salon->id,
@@ -561,9 +573,9 @@ class SocialIntegrationController extends Controller
         ]);
 
         $user = Auth::user();
-        $salon = $this->resolveSalonForUser($user);
+        $salon = $this->resolveSalonOwner($user);
         if (!$salon) {
-            return response()->json(['error' => 'Unauthorized'], 403);
+            return $this->salonOwnerForbiddenResponse();
         }
 
         if (!$salon->social_integrations_enabled) {
@@ -600,9 +612,9 @@ class SocialIntegrationController extends Controller
     public function disconnect(Request $request): JsonResponse
     {
         $user = Auth::user();
-        $salon = $this->resolveSalonForUser($user);
+        $salon = $this->resolveSalonOwner($user);
         if (!$salon) {
-            return response()->json(['error' => 'Unauthorized'], 403);
+            return $this->salonOwnerForbiddenResponse();
         }
 
         if (!$salon->social_integrations_enabled) {
@@ -616,6 +628,8 @@ class SocialIntegrationController extends Controller
             ->first();
 
         if ($integration) {
+            $this->revokeIntegrationOnProvider($integration);
+
             $integration->update([
                 'status' => 'revoked',
                 'auto_reply_enabled' => false,
@@ -644,6 +658,8 @@ class SocialIntegrationController extends Controller
             ->first();
 
         if ($integration) {
+            $this->revokeIntegrationOnProvider($integration);
+
             $integration->update([
                 'status' => 'revoked',
                 'auto_reply_enabled' => false,
@@ -721,7 +737,11 @@ class SocialIntegrationController extends Controller
             'ig_username' => $profile['username'] ?? null,
             'access_token' => $tokenData['access_token'],
             'token_type' => $tokenData['token_type'] ?? 'instagram_access_token',
-            'token_expires_at' => !empty($tokenData['expires_in']) ? now()->addSeconds((int) $tokenData['expires_in']) : null,
+            'token_expires_at' => $this->resolveTokenExpiryFromDebug(
+                $tokenData['access_token'],
+                !empty($tokenData['expires_in']) ? (int) $tokenData['expires_in'] : null
+            ),
+            'refresh_token' => $tokenData['refresh_token'] ?? null,
             'granted_scopes' => config('chatbot.meta.instagram_only.scopes', []),
             'status' => 'active',
             'connected_by_user_id' => $connectedByUserId,
@@ -799,10 +819,23 @@ class SocialIntegrationController extends Controller
         $grantedScopes = $integration->granted_scopes ?? [];
         $missingScopes = array_values(array_diff($requiredScopes, $grantedScopes));
 
+        $tokenDebug = ['success' => false, 'is_valid' => null];
+        if ($integration->access_token) {
+            $debugResult = $this->metaService->debugToken((string) $integration->access_token);
+            if ($debugResult['success'] ?? false) {
+                $tokenDebug = [
+                    'success' => true,
+                    'is_valid' => (bool) data_get($debugResult, 'data.is_valid', false),
+                    'expires_at' => data_get($debugResult, 'data.expires_at'),
+                ];
+            }
+        }
+
         return [
             'entitlement_enabled' => (bool) $integration->salon?->social_integrations_enabled,
             'chatbot_enabled' => (bool) $integration->salon?->chatbot_enabled,
             'token_status' => $integration->isTokenExpired() ? 'expired' : 'valid_or_unknown',
+            'token_debug' => $tokenDebug,
             'required_scopes' => array_values($requiredScopes),
             'granted_scopes' => array_values($grantedScopes),
             'missing_scopes' => $missingScopes,
@@ -890,7 +923,7 @@ class SocialIntegrationController extends Controller
             'ig_username' => $pageInfo['instagram_business_account']['username'] ?? null,
             'access_token' => $pageToken,
             'token_type' => 'page_access_token',
-            'token_expires_at' => $tokenExpiresInSeconds ? now()->addSeconds($tokenExpiresInSeconds) : null,
+            'token_expires_at' => $this->resolveTokenExpiryFromDebug($pageToken, $tokenExpiresInSeconds),
             'granted_scopes' => $page['granted_scopes'] ?? [],
             'status' => 'active',
             'connected_by_user_id' => $connectedByUserId,
@@ -908,45 +941,112 @@ class SocialIntegrationController extends Controller
 
     private function getPendingPageSelection(int $salonId, int $userId): ?array
     {
-        $pending = Session::get(self::PENDING_PAGE_SELECTION_KEY);
+        $pending = Cache::get($this->pendingPageCacheKey($salonId, $userId));
         if (!is_array($pending)) {
             return null;
         }
 
         if ((int) ($pending['salon_id'] ?? 0) !== $salonId || (int) ($pending['user_id'] ?? 0) !== $userId) {
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection($salonId, $userId);
             return null;
         }
 
         $pages = $pending['pages'] ?? null;
         if (!is_array($pages) || empty($pages)) {
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection($salonId, $userId);
             return null;
         }
 
         $createdAtRaw = $pending['created_at'] ?? null;
         if (!is_string($createdAtRaw) || trim($createdAtRaw) === '') {
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection($salonId, $userId);
             return null;
         }
 
         try {
             $createdAt = Carbon::parse($createdAtRaw);
         } catch (\Throwable $e) {
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection($salonId, $userId);
             return null;
         }
 
         if ($createdAt->diffInSeconds(now()) > self::PENDING_PAGE_SELECTION_TTL_SECONDS) {
-            $this->clearPendingPageSelection();
+            $this->clearPendingPageSelection($salonId, $userId);
             return null;
         }
+
+        $decryptedPages = collect($pages)
+            ->map(function (array $page) {
+                $encryptedToken = $page['access_token'] ?? null;
+                if (!is_string($encryptedToken) || $encryptedToken === '') {
+                    return null;
+                }
+
+                try {
+                    $page['access_token'] = decrypt($encryptedToken);
+                } catch (\Throwable $e) {
+                    return null;
+                }
+
+                return $page;
+            })
+            ->filter()
+            ->values()
+            ->all();
+
+        if (empty($decryptedPages)) {
+            $this->clearPendingPageSelection($salonId, $userId);
+            return null;
+        }
+
+        $pending['pages'] = $decryptedPages;
 
         return $pending;
     }
 
-    private function clearPendingPageSelection(): void
+    private function storePendingPageSelection(
+        int $salonId,
+        int $userId,
+        ?string $metaUserId,
+        ?int $tokenExpiresIn,
+        array $pages
+    ): void {
+        $encryptedPages = collect($pages)
+            ->map(fn (array $page) => [
+                'id' => (string) ($page['id'] ?? ''),
+                'name' => (string) ($page['name'] ?? ''),
+                'access_token' => encrypt((string) ($page['access_token'] ?? '')),
+                'granted_scopes' => is_array($page['granted_scopes'] ?? null) ? $page['granted_scopes'] : [],
+            ])
+            ->values()
+            ->all();
+
+        Cache::put(
+            $this->pendingPageCacheKey($salonId, $userId),
+            [
+                'salon_id' => $salonId,
+                'user_id' => $userId,
+                'meta_user_id' => $metaUserId,
+                'token_expires_in' => $tokenExpiresIn,
+                'created_at' => now()->toIso8601String(),
+                'pages' => $encryptedPages,
+            ],
+            self::PENDING_PAGE_SELECTION_TTL_SECONDS
+        );
+    }
+
+    private function pendingPageCacheKey(int $salonId, int $userId): string
     {
+        return self::PENDING_PAGE_SELECTION_KEY . ':' . $salonId . ':' . $userId;
+    }
+
+    private function clearPendingPageSelection(?int $salonId = null, ?int $userId = null): void
+    {
+        if ($salonId !== null && $userId !== null) {
+            Cache::forget($this->pendingPageCacheKey($salonId, $userId));
+            return;
+        }
+
         Session::forget(self::PENDING_PAGE_SELECTION_KEY);
     }
 
@@ -998,6 +1098,50 @@ class SocialIntegrationController extends Controller
         $version = ltrim((string) config('chatbot.meta.graph_api_version', 'v18.0'), '/');
 
         return 'https://www.facebook.com/' . $version . '/dialog/oauth';
+    }
+
+    private function revokeIntegrationOnProvider(SocialIntegration $integration): void
+    {
+        if (!$integration->access_token) {
+            return;
+        }
+
+        if (
+            $integration->fb_page_id
+            && ($integration->connection_mode ?? SocialIntegration::CONNECTION_MODE_FACEBOOK_PAGE) === SocialIntegration::CONNECTION_MODE_FACEBOOK_PAGE
+        ) {
+            $this->metaService->unsubscribeApp(
+                (string) $integration->fb_page_id,
+                (string) $integration->access_token
+            );
+
+            return;
+        }
+
+        if ($integration->isInstagramOnly()) {
+            $this->metaService->revokeInstagramPermissions((string) $integration->access_token);
+        }
+    }
+
+    private function resolveTokenExpiryFromDebug(string $accessToken, ?int $fallbackExpiresInSeconds = null): ?Carbon
+    {
+        $debugResult = $this->metaService->debugToken($accessToken);
+        if ($debugResult['success'] ?? false) {
+            $expiresAt = data_get($debugResult, 'data.expires_at');
+            if ($expiresAt === 0 || $expiresAt === '0') {
+                return null;
+            }
+
+            if (is_numeric($expiresAt) && (int) $expiresAt > 0) {
+                return Carbon::createFromTimestamp((int) $expiresAt);
+            }
+        }
+
+        if ($fallbackExpiresInSeconds && $fallbackExpiresInSeconds > 0) {
+            return now()->addSeconds($fallbackExpiresInSeconds);
+        }
+
+        return null;
     }
 }
 

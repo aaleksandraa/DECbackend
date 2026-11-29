@@ -45,14 +45,14 @@ class WidgetSetting extends Model
     /**
      * Check if domain is allowed.
      *
-     * Backward compatible: when no whitelist is configured, all domains are
-     * allowed (so existing unconfigured widgets keep working). When a whitelist
-     * IS configured, a missing/empty origin is denied - otherwise the whitelist
-     * could be bypassed simply by omitting the Referer header.
+     * When no whitelist is configured, all domains are allowed. The salon
+     * admin screen says an empty list means the widget works everywhere, and
+     * existing widgets are stored with an empty list. When a whitelist is
+     * configured, a missing/empty origin is denied so it cannot be bypassed
+     * by omitting the Referer header.
      */
     public function isDomainAllowed(?string $domain): bool
     {
-        // No whitelist configured -> allow all (backward compatible).
         if (empty($this->allowed_domains)) {
             return true;
         }

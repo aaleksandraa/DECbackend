@@ -138,8 +138,8 @@ class SalonService
         }
 
         // Check staff working hours
-        $staffHours = $staff->working_hours[$dayOfWeek] ?? null;
-        if (!$staffHours || !$staffHours['is_working']) {
+        $window = $staff->getEffectiveHoursForDay($dayOfWeek);
+        if (!$window) {
             \Log::info('Staff is not working on this day', [
                 'staff_id' => $staffId,
                 'day_of_week' => $dayOfWeek
@@ -147,16 +147,15 @@ class SalonService
             return [];
         }
 
-        // Determine start and end times (use the later start time and earlier end time)
-        $startTime = max($salonHours['open'], $staffHours['start']);
-        $endTime = min($salonHours['close'], $staffHours['end']);
+        $startTime = $window['start'];
+        $endTime = $window['end'];
 
         // DEBUG: Log working hours comparison
         \Log::info('Working Hours Comparison', [
             'salon_open' => $salonHours['open'],
             'salon_close' => $salonHours['close'],
-            'staff_start' => $staffHours['start'],
-            'staff_end' => $staffHours['end'],
+            'staff_start' => $staff->working_hours[$dayOfWeek]['start'] ?? null,
+            'staff_end' => $staff->working_hours[$dayOfWeek]['end'] ?? null,
             'effective_start' => $startTime,
             'effective_end' => $endTime,
             'explanation' => "Using later start ({$startTime}) and earlier end ({$endTime})"
@@ -198,9 +197,10 @@ class SalonService
             'last_slot' => end($slots) ?: null
         ]);
 
-        // CRITICAL: Filter out past slots for today
-        $isToday = ($isoDate === date('Y-m-d'));
-        $currentTime = date('H:i');
+        // Filter out past slots for today using business wall-clock.
+        $businessNow = \Carbon\Carbon::now(config('app.business_timezone', 'Europe/Sarajevo'));
+        $isToday = ($isoDate === $businessNow->format('Y-m-d'));
+        $currentTime = $businessNow->format('H:i');
 
         // Filter out slots that are not available
         $availableSlots = [];
@@ -348,14 +348,13 @@ class SalonService
         }
 
         // Check staff working hours
-        $staffHours = $staff->working_hours[$dayOfWeek] ?? null;
-        if (!$staffHours || !$staffHours['is_working']) {
+        $window = $staff->getEffectiveHoursForDay($dayOfWeek);
+        if (!$window) {
             return [];
         }
 
-        // Use the most restrictive hours (salon vs staff)
-        $effectiveStart = max($salonHours['open'], $staffHours['start']);
-        $effectiveEnd = min($salonHours['close'], $staffHours['end']);
+        $effectiveStart = $window['start'];
+        $effectiveEnd = $window['end'];
 
         // Calculate latest possible start time based on TOTAL duration
         $endTimeTimestamp = strtotime($effectiveEnd);
@@ -372,9 +371,9 @@ class SalonService
         // Filter slots where staff is available for the TOTAL duration
         $availableSlots = [];
 
-        // CRITICAL: Filter out past slots for today
-        $isToday = ($isoDate === date('Y-m-d'));
-        $currentTime = date('H:i');
+        $businessNow = \Carbon\Carbon::now(config('app.business_timezone', 'Europe/Sarajevo'));
+        $isToday = ($isoDate === $businessNow->format('Y-m-d'));
+        $currentTime = $businessNow->format('H:i');
 
         foreach ($potentialSlots as $slot) {
             // Skip past slots for today

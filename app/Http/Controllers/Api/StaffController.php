@@ -172,6 +172,8 @@ class StaffController extends Controller
         $request->validate([
             'date' => 'sometimes|string',
             'status' => 'sometimes|in:pending,confirmed,in_progress,completed,cancelled,no_show',
+            'per_page' => 'sometimes|integer|min:1|max:100',
+            'page' => 'sometimes|integer|min:1',
         ]);
 
         $query = $staff->appointments()->with(['service', 'client']);
@@ -189,10 +191,19 @@ class StaffController extends Controller
             $query->where('status', $request->status);
         }
 
-        $appointments = $query->orderBy('date', 'desc')->orderBy('time', 'desc')->get();
+        $perPage = min((int) $request->input('per_page', 50), 100);
+        $appointments = $query->orderBy('date', 'desc')
+            ->orderBy('time', 'desc')
+            ->paginate($perPage);
 
         return response()->json([
             'appointments' => AppointmentResource::collection($appointments),
+            'meta' => [
+                'current_page' => $appointments->currentPage(),
+                'last_page' => $appointments->lastPage(),
+                'per_page' => $appointments->perPage(),
+                'total' => $appointments->total(),
+            ],
         ]);
     }
 

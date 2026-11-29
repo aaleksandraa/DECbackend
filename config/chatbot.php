@@ -69,6 +69,7 @@ return [
             'profile_url' => env('META_INSTAGRAM_ONLY_PROFILE_URL'),
             'send_url' => env('META_INSTAGRAM_ONLY_SEND_URL'),
             'oauth_redirect_uri' => env('META_INSTAGRAM_ONLY_REDIRECT_URI', env('META_OAUTH_REDIRECT_URI')),
+            'revoke_url' => env('META_INSTAGRAM_ONLY_REVOKE_URL'),
             'scopes' => array_filter(explode(',', env(
                 'META_INSTAGRAM_ONLY_SCOPES',
                 'instagram_business_basic,instagram_business_manage_messages'
@@ -221,7 +222,7 @@ return [
     */
 
     'features' => [
-        'auto_booking' => env('CHATBOT_FEATURE_AUTO_BOOKING', false),
+        'auto_booking' => env('CHATBOT_FEATURE_AUTO_BOOKING', true),
         'rich_media' => env('CHATBOT_FEATURE_RICH_MEDIA', false),
         'quick_replies' => env('CHATBOT_FEATURE_QUICK_REPLIES', false),
         'proactive_messages' => env('CHATBOT_FEATURE_PROACTIVE_MESSAGES', false),

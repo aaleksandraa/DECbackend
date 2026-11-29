@@ -536,35 +536,76 @@ class AppointmentController extends Controller
             ], 403);
         }
 
-        // Get all appointments for the month
-        $query = Appointment::whereBetween('date', [$startDate->format('Y-m-d'), $endDate->format('Y-m-d')])
-            ->where('salon_id', $salonId)
-            ->whereIn('status', ['confirmed', 'in_progress', 'completed']);
-
-        if ($staffId) {
-            $query->where('staff_id', $staffId);
+        if ($user->isSalonOwner() && $request->filled('staff_id') && $request->query('staff_id') !== 'all') {
+            $requestedStaffId = (int) $request->query('staff_id');
+            $staffBelongsToSalon = Staff::where('salon_id', $salonId)->where('id', $requestedStaffId)->exists();
+            if (!$staffBelongsToSalon) {
+                return response()->json([
+                    'message' => 'Frizer ne pripada ovom salonu.',
+                ], 422);
+            }
+            $staffId = $requestedStaffId;
         }
 
-        $appointments = $query->get();
+        $salon = Salon::find($salonId);
+        $staffMembers = Staff::where('salon_id', $salonId)
+            ->when($staffId, fn ($query) => $query->where('id', $staffId))
+            ->get();
 
-        // Get working hours
-        $workingHours = $this->getWorkingHours($user, $staffId);
+        $appointments = Appointment::query()
+            ->whereBetween('date', [$startDate->format('Y-m-d'), $endDate->format('Y-m-d')])
+            ->where('salon_id', $salonId)
+            ->whereIn('status', ['confirmed', 'in_progress', 'completed'])
+            ->when($staffId, fn ($query) => $query->where('staff_id', $staffId))
+            ->get(['date', 'staff_id', 'time', 'end_time']);
 
-        // Calculate capacity for each day
+        $appointmentsByStaffDate = [];
+        foreach ($appointments as $appointment) {
+            $appointmentDate = $appointment->date instanceof Carbon
+                ? $appointment->date->format('Y-m-d')
+                : substr((string) $appointment->date, 0, 10);
+            $appointmentsByStaffDate[$appointment->staff_id][$appointmentDate][] = $appointment;
+        }
+
+        // Calculate capacity for each day from that day's working hours.
         $capacityData = [];
         $currentDate = $startDate->copy();
 
         while ($currentDate <= $endDate) {
             $dateStr = $currentDate->format('Y-m-d');
-            $dayAppointments = $appointments->filter(function ($app) use ($dateStr) {
-                return $app->date === $dateStr;
-            });
+            $totalSlots = 0;
+            $occupiedSlots = 0;
 
-            // Calculate total slots (30-minute slots)
-            $totalSlots = $this->calculateTotalSlots($workingHours['start'], $workingHours['end']);
-            $occupiedSlots = $dayAppointments->count();
+            if ($staffMembers->isEmpty()) {
+                $window = $this->salonDayWindow($salon, $currentDate);
+                if ($window) {
+                    $dayAppointments = [];
+                    foreach ($appointmentsByStaffDate as $appointmentsByDate) {
+                        foreach ($appointmentsByDate[$dateStr] ?? [] as $appointment) {
+                            $dayAppointments[] = $appointment;
+                        }
+                    }
+                    $covered = $this->coveredSlotCount($window, $dayAppointments);
+                    $totalSlots = $covered['total'];
+                    $occupiedSlots = $covered['occupied'];
+                }
+            } else {
+                foreach ($staffMembers as $staffMember) {
+                    $window = $this->staffDayWindow($staffMember, $salon, $currentDate);
+                    if (!$window) {
+                        continue;
+                    }
+                    $covered = $this->coveredSlotCount(
+                        $window,
+                        $appointmentsByStaffDate[$staffMember->id][$dateStr] ?? []
+                    );
+                    $totalSlots += $covered['total'];
+                    $occupiedSlots += $covered['occupied'];
+                }
+            }
+
             $freeSlots = max(0, $totalSlots - $occupiedSlots);
-            $percentage = $totalSlots > 0 ? round(($occupiedSlots / $totalSlots) * 100) : 0;
+            $percentage = $totalSlots > 0 ? (int) round(($occupiedSlots / $totalSlots) * 100) : 0;
 
             // Determine status and color
             if ($percentage >= 100) {
@@ -598,6 +639,120 @@ class AppointmentController extends Controller
             'month' => $month,
             'capacity' => $capacityData,
         ]);
+    }
+
+    /**
+     * Working window for one salon day, in minutes from midnight.
+     *
+     * @return array{0: int, 1: int}|null
+     */
+    private function salonDayWindow(?Salon $salon, Carbon $date): ?array
+    {
+        $dayKey = strtolower($date->format('l'));
+        $dayHours = $salon?->working_hours[$dayKey] ?? null;
+
+        return $this->openWindowMinutes($dayHours, false);
+    }
+
+    /**
+     * Staff window for one day, clipped to the hours the salon is open.
+     *
+     * @return array{0: int, 1: int}|null
+     */
+    private function staffDayWindow(Staff $staff, ?Salon $salon, Carbon $date): ?array
+    {
+        $salonWindow = $this->salonDayWindow($salon, $date);
+        if (!$salonWindow) {
+            return null;
+        }
+
+        $dayKey = strtolower($date->format('l'));
+        $staffDay = $staff->working_hours[$dayKey] ?? null;
+        if (!$staffDay) {
+            return $salonWindow;
+        }
+
+        $staffWindow = $this->openWindowMinutes($staffDay, true);
+        if (!$staffWindow) {
+            return null;
+        }
+
+        $start = max($salonWindow[0], $staffWindow[0]);
+        $end = min($salonWindow[1], $staffWindow[1]);
+
+        return $start < $end ? [$start, $end] : null;
+    }
+
+    /**
+     * @return array{0: int, 1: int}|null
+     */
+    private function openWindowMinutes(?array $dayHours, bool $staffSchedule): ?array
+    {
+        if (!$dayHours) {
+            return null;
+        }
+
+        $isOpen = $staffSchedule
+            ? ($dayHours['is_working'] ?? false)
+            : ($dayHours['is_open'] ?? false);
+        if ($isOpen === false || $isOpen === 0 || $isOpen === '0' || $isOpen === 'false') {
+            return null;
+        }
+
+        $start = $this->minutesFromTime($staffSchedule ? ($dayHours['start'] ?? null) : ($dayHours['open'] ?? null));
+        $end = $this->minutesFromTime($staffSchedule ? ($dayHours['end'] ?? null) : ($dayHours['close'] ?? null));
+        if ($start === null || $end === null || $start >= $end) {
+            return null;
+        }
+
+        return [$start, $end];
+    }
+
+    private function minutesFromTime(?string $time): ?int
+    {
+        if (!$time || !preg_match('/^(\d{1,2}):(\d{2})/', $time, $matches)) {
+            return null;
+        }
+
+        return ((int) $matches[1]) * 60 + (int) $matches[2];
+    }
+
+    /**
+     * Count 30-minute slots in the window, and how many overlap this person's appointments.
+     *
+     * @param  array{0: int, 1: int}  $window
+     * @param  iterable<Appointment>  $appointments
+     * @return array{total: int, occupied: int}
+     */
+    private function coveredSlotCount(array $window, iterable $appointments): array
+    {
+        [$windowStart, $windowEnd] = $window;
+        $total = intdiv($windowEnd - $windowStart, 30);
+        if ($total <= 0) {
+            return ['total' => 0, 'occupied' => 0];
+        }
+
+        $occupiedFlags = array_fill(0, $total, false);
+        foreach ($appointments as $appointment) {
+            $start = $this->minutesFromTime($appointment->time);
+            $end = $this->minutesFromTime($appointment->end_time);
+            if ($start === null || $end === null || $end <= $start) {
+                continue;
+            }
+
+            for ($index = 0; $index < $total; $index++) {
+                $slotStart = $windowStart + ($index * 30);
+                $slotEnd = $slotStart + 30;
+                if ($start < $slotEnd && $end > $slotStart) {
+                    $occupiedFlags[$index] = true;
+                }
+            }
+        }
+
+        return [
+            'total' => $total,
+            'occupied' => count(array_filter($occupiedFlags)),
+        ];
     }
 
     /**
@@ -686,11 +841,14 @@ class AppointmentController extends Controller
         $startDate = Carbon::create($year, $monthNum, 1)->startOfMonth();
         $endDate = $startDate->copy()->endOfMonth();
 
-        // Get all appointments for the month for this salon
-        $appointments = Appointment::whereBetween('date', [$startDate->format('Y-m-d'), $endDate->format('Y-m-d')])
+        // Get appointment counts for the month for this salon
+        $occupiedByDate = Appointment::query()
+            ->whereBetween('date', [$startDate->format('Y-m-d'), $endDate->format('Y-m-d')])
             ->where('salon_id', $salonId)
             ->whereIn('status', ['confirmed', 'in_progress', 'completed'])
-            ->get();
+            ->selectRaw('date, COUNT(*) as occupied_count')
+            ->groupBy('date')
+            ->pluck('occupied_count', 'date');
 
         // Get salon working hours
         $salon = Salon::find($salonId);
@@ -726,13 +884,9 @@ class AppointmentController extends Controller
 
         while ($currentDate <= $endDate) {
             $dateStr = $currentDate->format('Y-m-d');
-            $dayAppointments = $appointments->filter(function ($app) use ($dateStr) {
-                return $app->date === $dateStr;
-            });
 
-            // Calculate total slots (30-minute slots)
             $totalSlots = $this->calculateTotalSlots($workingHours['start'], $workingHours['end']);
-            $occupiedSlots = $dayAppointments->count();
+            $occupiedSlots = (int) ($occupiedByDate->get($dateStr) ?? $occupiedByDate->get($currentDate->toDateString()) ?? 0);
             $freeSlots = max(0, $totalSlots - $occupiedSlots);
             $percentage = $totalSlots > 0 ? round(($occupiedSlots / $totalSlots) * 100) : 0;
 

@@ -11,6 +11,7 @@ use App\Mail\AppointmentCancelledMail;
 use App\Mail\NewAppointmentNotificationMail;
 use App\Mail\ReviewRequestMail;
 use App\Events\NewNotification;
+use App\Jobs\SendPushNotification;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Log;
@@ -142,6 +143,13 @@ class NotificationService
 
             // Broadcast instant notification
             broadcast(new NewNotification($clientNotification, $appointment->client_id));
+
+            $this->queueClientAppointmentPush(
+                $client,
+                $appointment->status === 'confirmed' ? 'Termin potvrđen' : 'Termin zakazan',
+                "Vaš termin u salonu '{$salon->name}' za {$formattedDate} u {$formattedTime}h {$statusMessage}",
+                $this->appointmentPushData($appointment, $appointment->status === 'confirmed' ? 'appointment_confirmed' : 'new_appointment')
+            );
         }
     }
 
@@ -241,6 +249,13 @@ class NotificationService
 
             // Broadcast instant notification
             broadcast(new NewNotification($clientNotification, $firstAppointment->client_id));
+
+            $this->queueClientAppointmentPush(
+                $client,
+                $firstAppointment->status === 'confirmed' ? 'Termin potvrđen' : 'Termin zakazan',
+                "Vaš termin u salonu '{$salon->name}' za {$formattedDate} u {$formattedTime}h {$statusMessage}",
+                $this->appointmentPushData($firstAppointment, $firstAppointment->status === 'confirmed' ? 'appointment_confirmed' : 'new_appointment')
+            );
         }
     }
 
@@ -274,6 +289,12 @@ class NotificationService
                         'related_id' => $appointment->id,
                     ]);
                     broadcast(new NewNotification($confirmedNotification, $appointment->client_id));
+                    $this->queueClientAppointmentPush(
+                        $client,
+                        'Termin potvrđen',
+                        "Vaš termin za '{$service->name}' u salonu '{$salon->name}' za {$formattedDate} u {$formattedTime}h je potvrđen",
+                        $this->appointmentPushData($appointment, 'appointment_confirmed')
+                    );
                     break;
 
                 case 'cancelled':
@@ -285,6 +306,12 @@ class NotificationService
                         'related_id' => $appointment->id,
                     ]);
                     broadcast(new NewNotification($cancelledNotification, $appointment->client_id));
+                    $this->queueClientAppointmentPush(
+                        $client,
+                        'Termin otkazan',
+                        "Vaš termin za '{$service->name}' u salonu '{$salon->name}' za {$formattedDate} u {$formattedTime}h je otkazan",
+                        $this->appointmentPushData($appointment, 'appointment_cancelled')
+                    );
 
                     // Send email to client when salon cancels their appointment
                     $client = $appointment->client;
@@ -547,6 +574,53 @@ class NotificationService
                 'has_email' => !empty($appointment->client_email),
             ]);
         }
+    }
+
+    public function sendAppointmentReminderPush(Appointment $appointment, string $reminderType): void
+    {
+        $appointment->loadMissing(['salon', 'staff', 'service', 'client']);
+
+        if (!$appointment->client_id || !$appointment->client || !$appointment->client->wantsPushReminders()) {
+            return;
+        }
+
+        $formattedDate = $this->formatDate($appointment->date);
+        $formattedTime = $this->formatTime($appointment->time);
+        $salon = $appointment->salon;
+        $serviceName = $appointment->service?->name ?? 'termin';
+
+        $title = $reminderType === 'same_day' ? 'Danas imate termin' : 'Podsjetnik za termin';
+        $body = $reminderType === 'same_day'
+            ? "Danas u {$formattedTime}h imate '{$serviceName}' u salonu '{$salon->name}'."
+            : "Sutra ({$formattedDate}) u {$formattedTime}h imate '{$serviceName}' u salonu '{$salon->name}'.";
+
+        SendPushNotification::dispatch(
+            $appointment->client_id,
+            $title,
+            $body,
+            $this->appointmentPushData(
+                $appointment,
+                $reminderType === 'same_day' ? 'appointment_reminder_same_day' : 'appointment_reminder_day_before'
+            )
+        );
+    }
+
+    private function queueClientAppointmentPush(?User $client, string $title, string $body, array $data): void
+    {
+        if (!$client || !$client->wantsAppointmentUpdatePush()) {
+            return;
+        }
+
+        SendPushNotification::dispatch($client->id, $title, $body, $data);
+    }
+
+    private function appointmentPushData(Appointment $appointment, string $type): array
+    {
+        return [
+            'type' => $type,
+            'appointment_id' => (string) $appointment->id,
+            'screen' => 'appointment',
+        ];
     }
 
     /**

@@ -2,32 +2,39 @@
 
 namespace App\Support;
 
+use App\Services\CacheService;
 use Illuminate\Support\Facades\Cache;
 
 class SitemapCache
 {
     /**
-     * Centralized sitemap cache keys.
+     * Centralized sitemap cache key suffixes.
      *
      * @var array<int, string>
      */
-    private const KEYS = [
-        'sitemap_index',
-        'sitemap_static',
-        'sitemap_cities',
-        'sitemap_salons',
-        'sitemap_staff',
-        'sitemap_services',
+    private const KEY_SUFFIXES = [
+        'index',
+        'static',
+        'cities',
+        'salons',
+        'staff',
+        'services',
     ];
 
+    public static function key(string $suffix): string
+    {
+        return 'sitemap_v' . CacheService::sitemapCacheVersion() . '_' . $suffix;
+    }
+
     /**
-     * Clear all sitemap cache fragments.
+     * Clear all sitemap cache fragments for the current version.
      */
     public static function clearAll(): void
     {
-        foreach (self::KEYS as $key) {
-            Cache::forget($key);
+        foreach (self::KEY_SUFFIXES as $suffix) {
+            Cache::forget(self::key($suffix));
         }
+
+        CacheService::bumpSitemapCacheVersion();
     }
 }
-

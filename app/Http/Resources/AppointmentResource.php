@@ -2,12 +2,27 @@
 
 namespace App\Http\Resources;
 
+use App\Models\Appointment;
 use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Facades\URL;
 
 class AppointmentResource extends JsonResource
 {
+    /**
+     * @param  mixed  $resource
+     */
+    public static function collection($resource): AnonymousResourceCollection
+    {
+        $items = method_exists($resource, 'getCollection')
+            ? $resource->getCollection()
+            : collect($resource);
+
+        Appointment::preloadServicesForCollection($items);
+
+        return parent::collection($resource);
+    }
     /**
      * Transform the resource into an array.
      *
@@ -15,8 +30,13 @@ class AppointmentResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
-        // Get services - either single service or multiple services
-        $services = $this->services();
+        /** @var Appointment $appointment */
+        $appointment = $this->resource;
+        if (!$appointment->relationLoaded('resolvedServices')) {
+            Appointment::preloadServicesForCollection(collect([$appointment]));
+        }
+
+        $services = $appointment->services();
         $isMultiService = $this->isMultiService();
 
         return [

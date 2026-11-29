@@ -8,6 +8,8 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
+use Illuminate\Session\TokenMismatchException;
 
 return Application::configure()
     ->withProviders()
@@ -26,6 +28,13 @@ return Application::configure()
             'bot.protection' => \App\Http\Middleware\BotProtection::class,
         ]);
 
+        // Widget embeds call the API from salon websites. Global CORS would
+        // answer their preflight before the widget middleware can allow it.
+        $middleware->replace(
+            \Illuminate\Http\Middleware\HandleCors::class,
+            \App\Http\Middleware\HandleCors::class
+        );
+
         // Dodaj Security Headers middleware za sve API rute
         $middleware->append(\App\Http\Middleware\SecurityHeaders::class);
 
@@ -38,9 +47,15 @@ return Application::configure()
         // Dodaj stateful middleware za Sanctum SPA autentifikaciju
         $middleware->statefulApi();
 
-        // Isključi API rute iz CSRF verifikacije
         $middleware->validateCsrfTokens(except: [
-            'api/*',
+            'api/v1/chatbot/webhook',
+            'api/chatbot/webhook',
+            'api/v1/meta/data-deletion',
+            'api/v1/auth/token-login',
+            'api/v1/forgot-password',
+            'api/v1/reset-password',
+            'api/v1/email/resend',
+            'api/v1/register',
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
@@ -69,11 +84,14 @@ return Application::configure()
         // Handle validation errors
         $exceptions->render(function (ValidationException $e, Request $request) {
             if ($request->is('api/*')) {
+                $errors = $e->errors();
+                $firstMessage = collect($errors)->flatten()->filter()->first();
+
                 return response()->json([
                     'success' => false,
-                    'message' => 'Validacija nije uspjela.',
+                    'message' => $firstMessage ?: 'Validacija nije uspjela.',
                     'error_code' => 'VALIDATION_ERROR',
-                    'errors' => $e->errors(),
+                    'errors' => $errors,
                 ], 422);
             }
         });
@@ -86,6 +104,33 @@ return Application::configure()
                     'message' => 'Niste autentificirani.',
                     'error_code' => 'UNAUTHENTICATED',
                 ], 401);
+            }
+        });
+
+        $exceptions->render(function (TokenMismatchException $e, Request $request) {
+            if ($request->is('api/*')) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Sigurnosna provjera nije uspjela. Osvježite stranicu i pokušajte ponovo.',
+                    'error_code' => 'CSRF_TOKEN_MISMATCH',
+                ], 419);
+            }
+        });
+
+        // Rate limit (Laravel default throttle middleware)
+        $exceptions->render(function (ThrottleRequestsException $e, Request $request) {
+            if ($request->is('api/*')) {
+                $retryAfter = (int) ($e->getHeaders()['Retry-After'] ?? 60);
+                $waitMessage = $retryAfter < 60
+                    ? 'Previše zahtjeva. Pokušajte ponovo za ' . $retryAfter . ' sekundi.'
+                    : 'Previše zahtjeva. Pokušajte ponovo za ' . (int) ceil($retryAfter / 60) . ' minuta.';
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $waitMessage,
+                    'error_code' => 'TOO_MANY_REQUESTS',
+                    'retry_after' => $retryAfter,
+                ], 429, $e->getHeaders());
             }
         });
     })

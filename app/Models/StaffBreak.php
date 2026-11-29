@@ -102,6 +102,13 @@ class StaffBreak extends Model
             $array['end_date'] = $this->end_date->format('d.m.Y');
         }
 
+        if (!empty($array['start_time'])) {
+            $array['start_time'] = substr((string) $array['start_time'], 0, 5);
+        }
+        if (!empty($array['end_time'])) {
+            $array['end_time'] = substr((string) $array['end_time'], 0, 5);
+        }
+
         return $array;
     }
 }

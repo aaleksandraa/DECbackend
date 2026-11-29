@@ -56,7 +56,7 @@ class WidgetCors
         }
 
         $response->headers->set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        $response->headers->set('Access-Control-Allow-Headers', 'Content-Type, X-Widget-Key, X-Requested-With');
+        $response->headers->set('Access-Control-Allow-Headers', 'Content-Type, X-Widget-Key, X-Requested-With, Idempotency-Key');
         $response->headers->set('Access-Control-Max-Age', '86400'); // 24 hours
 
         // Don't set Access-Control-Allow-Credentials for widget routes

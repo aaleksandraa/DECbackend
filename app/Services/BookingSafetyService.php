@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Appointment;
+use Illuminate\Support\Facades\DB;
 
 class BookingSafetyService
 {
@@ -121,6 +122,57 @@ class BookingSafetyService
         }
 
         return $conflicts;
+    }
+
+    /**
+     * Resolve active overlap conflicts by cancelling the newer appointment in each pair.
+     *
+     * @return array{resolved: int, cancelled_ids: array<int>, dry_run: bool}
+     */
+    public function resolveOverlapConflicts(bool $dryRun = true): array
+    {
+        $conflicts = $this->findOverlapConflicts();
+        $cancelledIds = [];
+
+        foreach ($conflicts as $conflict) {
+            $cancelId = max((int) $conflict['first_id'], (int) $conflict['second_id']);
+            if (in_array($cancelId, $cancelledIds, true)) {
+                continue;
+            }
+
+            if (!$dryRun) {
+                $appointment = Appointment::find($cancelId);
+                if ($appointment) {
+                    $suffix = ' [auto-resolved overlap conflict]';
+                    $notes = trim((string) $appointment->notes);
+                    $appointment->forceFill([
+                        'status' => 'cancelled',
+                        'notes' => $notes === '' ? ltrim($suffix) : $notes.$suffix,
+                    ])->saveQuietly();
+                }
+            }
+
+            $cancelledIds[] = $cancelId;
+        }
+
+        return [
+            'resolved' => count($cancelledIds),
+            'cancelled_ids' => $cancelledIds,
+            'dry_run' => $dryRun,
+        ];
+    }
+
+    public function overlapConstraintActive(): bool
+    {
+        if (\Illuminate\Support\Facades\DB::getDriverName() !== 'pgsql') {
+            return false;
+        }
+
+        $result = \Illuminate\Support\Facades\DB::select(
+            "SELECT 1 FROM pg_constraint WHERE conname = 'appointments_no_overlap' LIMIT 1"
+        );
+
+        return !empty($result);
     }
 
     private function isEmptyServiceIds(Appointment $appointment): bool

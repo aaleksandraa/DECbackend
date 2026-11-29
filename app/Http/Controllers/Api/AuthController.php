@@ -17,6 +17,8 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
+use Carbon\Carbon;
 
 class AuthController extends Controller
 {
@@ -193,17 +195,16 @@ class AuthController extends Controller
         if ($request->user()) {
             $user = $request->user();
         } else {
-            // For unauthenticated users, require email parameter
             $request->validate([
-                'email' => 'required|email|exists:users,email'
+                'email' => 'required|email',
             ]);
 
             $user = User::where('email', $request->email)->first();
 
             if (!$user) {
                 return response()->json([
-                    'message' => 'Korisnik nije pronađen.'
-                ], 404);
+                    'message' => 'Ako nalog postoji, verifikacijski email je poslan.',
+                ]);
             }
         }
 
@@ -249,6 +250,43 @@ class AuthController extends Controller
     }
 
     /**
+     * Stateless login (Bearer token only) — for Safari/iOS where CSRF cookies fail cross-subdomain.
+     */
+    public function tokenLogin(Request $request): JsonResponse
+    {
+        $request->validate([
+            'email' => 'required|email',
+            'password' => 'required',
+        ]);
+
+        $user = User::where('email', $request->email)->first();
+
+        if (!$user || !Hash::check($request->password, $user->password)) {
+            return response()->json(['message' => 'Pogrešni podaci.'], 401);
+        }
+
+        if (!$user->hasVerifiedEmail()) {
+            return response()->json([
+                'message' => 'Molimo potvrdite vašu email adresu prije prijave.',
+                'email_not_verified' => true,
+                'email' => $user->email,
+            ], 403);
+        }
+
+        $user->tokens()->where('name', 'spa-token')->delete();
+        $accessToken = $this->createWebAccessToken($user, 'spa-token');
+
+        $user = $this->hydrateUserForAuthResponse($user);
+
+        return response()->json([
+            'user' => $user,
+            'message' => 'Login successful',
+            'access_token' => $accessToken,
+            'token_type' => 'Bearer',
+        ]);
+    }
+
+    /**
      * Login a user.
      */
     public function login(Request $request): JsonResponse
@@ -285,11 +323,76 @@ class AuthController extends Controller
 
         // Resilient fallback: short-lived Sanctum token stored in HttpOnly cookie.
         // Keeps auth functional if session storage/proxy intermittently fails.
-        $user->tokens()->where('name', 'spa-cookie')->delete();
-        $accessToken = $user->createToken('spa-cookie')->plainTextToken;
-        $tokenTtlMinutes = (int) config('sanctum.expiration', 60 * 24 * 7);
+        $isMobileClient = $request->header('X-Client-Type') === 'mobile'
+            || $request->boolean('mobile_client');
+        $tokenName = $isMobileClient ? 'mobile-app' : 'spa-cookie';
+        if ($isMobileClient) {
+            $accessToken = $this->createMobileAccessToken($user);
+        } else {
+            $user->tokens()->where('name', 'spa-cookie')->delete();
+            $accessToken = $this->createWebAccessToken($user, 'spa-cookie');
+        }
+        $tokenTtlMinutes = (int) config('sanctum.web_token_expiration', 60 * 24 * 7);
 
-        // Load related data based on user role with status for pending check
+        $user = $this->hydrateUserForAuthResponse($user);
+
+        $response = response()->json([
+            'user' => $user,
+            'message' => 'Login successful',
+        ]);
+
+        $tokenPayload = [
+            'access_token' => $accessToken,
+            'token_type' => 'Bearer',
+        ];
+
+        if ($isMobileClient) {
+            return $response->setData(array_merge($response->getData(true), $tokenPayload));
+        }
+
+        $response->setData(array_merge($response->getData(true), $tokenPayload));
+
+        $isSecureRequest = $request->isSecure() || (bool) config('session.secure');
+        $sameSite = config('session.same_site', 'lax');
+        if (!in_array($sameSite, ['lax', 'strict', 'none'], true)) {
+            $sameSite = $isSecureRequest ? 'none' : 'lax';
+        }
+
+        $cookieDomain = config('session.domain');
+        if (is_string($cookieDomain) && $cookieDomain === '') {
+            $cookieDomain = null;
+        }
+
+        $response->cookie(
+            'spa_auth',
+            $accessToken,
+            $tokenTtlMinutes,
+            '/',
+            $cookieDomain,
+            $isSecureRequest,
+            true,
+            false,
+            $sameSite
+        );
+
+        return $response;
+    }
+
+    private function createMobileAccessToken(User $user): string
+    {
+        return $user->createToken('mobile-app', ['*'], null)->plainTextToken;
+    }
+
+    private function createWebAccessToken(User $user, string $tokenName): string
+    {
+        $minutes = (int) config('sanctum.web_token_expiration', 60 * 24 * 7);
+        $expiresAt = Carbon::now()->addMinutes($minutes);
+
+        return $user->createToken($tokenName, ['*'], $expiresAt)->plainTextToken;
+    }
+
+    private function hydrateUserForAuthResponse(User $user): User
+    {
         if ($user->role === 'salon') {
             $user->load('ownedSalon');
             $user->salon = $user->ownedSalon ? [
@@ -312,30 +415,7 @@ class AuthController extends Controller
             }
         }
 
-        $response = response()->json([
-            'user' => $user,
-            'message' => 'Login successful',
-            // Runtime fallback for SPA (kept in memory on frontend, not persisted in localStorage).
-            'access_token' => $accessToken,
-            'token_type' => 'Bearer',
-        ]);
-
-        $isSecureRequest = $request->isSecure() || (bool) config('session.secure');
-        $sameSite = $isSecureRequest ? 'none' : 'lax';
-
-        $response->cookie(
-            'spa_auth',
-            $accessToken,
-            $tokenTtlMinutes,
-            '/',
-            null, // host-only cookie (api domain) to avoid domain misconfiguration issues
-            $isSecureRequest,
-            true,
-            false,
-            $sameSite
-        );
-
-        return $response;
+        return $user;
     }
 
     /**
@@ -343,9 +423,15 @@ class AuthController extends Controller
      */
     public function logout(Request $request): JsonResponse
     {
-        $currentToken = $request->user()?->currentAccessToken();
-        if ($currentToken) {
+        $user = $request->user();
+        $currentToken = $user?->currentAccessToken();
+
+        // Session login makes Sanctum attach a TransientToken. It has no delete()
+        // method, and calling it turned every SPA logout into a 500.
+        if ($currentToken instanceof PersonalAccessToken) {
             $currentToken->delete();
+        } elseif ($user) {
+            $user->tokens()->whereIn('name', ['spa-cookie', 'spa-token'])->delete();
         }
 
         Auth::guard('web')->logout();
@@ -355,10 +441,21 @@ class AuthController extends Controller
             $request->session()->regenerateToken();
         }
 
-        $response = response()->json(['message' => 'Odjavljen']);
-        $response->withoutCookie('spa_auth', '/');
+        $secure = $request->isSecure() || (bool) config('session.secure');
 
-        return $response;
+        return response()
+            ->json(['message' => 'Odjavljen'])
+            ->withCookie(cookie(
+                'spa_auth',
+                '',
+                -2628000,
+                '/',
+                null,
+                $secure,
+                true,
+                false,
+                $secure ? 'none' : 'lax'
+            ));
     }
 
     /**

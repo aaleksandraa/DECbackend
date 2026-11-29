@@ -6,6 +6,7 @@ use App\Models\Appointment;
 use App\Models\Service;
 use App\Models\Staff;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 
 class AppointmentService
 {
@@ -58,15 +59,25 @@ class AppointmentService
         // Convert date to day of week
         $dayOfWeek = strtolower(Carbon::parse($isoDate)->format('l'));
 
-        // Check working hours
-        $workingHours = $staff->working_hours[$dayOfWeek] ?? null;
-        if (!$workingHours || !$workingHours['is_working']) {
-            return 'STAFF_NOT_WORKING';
+        $staff->loadMissing(['salon', 'salon.salonBreaks', 'salon.salonVacations', 'breaks', 'vacations']);
+        $salon = $staff->salon;
+
+        $window = $staff->getEffectiveHoursForDay($dayOfWeek);
+        if (!$window) {
+            $staffHours = $staff->working_hours[$dayOfWeek] ?? null;
+            if (!Staff::isDayWorking($staffHours)) {
+                return 'STAFF_NOT_WORKING';
+            }
+
+            return 'OUTSIDE_WORKING_HOURS';
         }
 
-        // Check if time is within working hours
-        $startTime = strtotime($workingHours['start']);
-        $endTime = strtotime($workingHours['end']);
+        $effectiveStart = $window['start'];
+        $effectiveEnd = $window['end'];
+
+        // Check if time is within the salon/staff window
+        $startTime = strtotime($effectiveStart);
+        $endTime = strtotime($effectiveEnd);
         $appointmentTime = strtotime($time);
         $appointmentEndTime = strtotime("+{$duration} minutes", $appointmentTime);
 
@@ -75,7 +86,6 @@ class AppointmentService
         }
 
         // Check for salon breaks
-        $salon = $staff->salon;
         foreach ($salon->salonBreaks as $break) {
             if (!$break->is_active) continue;
 
@@ -309,11 +319,9 @@ class AppointmentService
      */
     public function isSalonAvailable(int $salonId, string $date, ?string $time = null, int $duration = 60): bool
     {
-        // Convert date to ISO format
         $isoDate = $this->toIsoDate($date);
         $dayOfWeek = strtolower(Carbon::parse($isoDate)->format('l'));
 
-        // Get all active staff from this salon
         $staffMembers = Staff::where('salon_id', $salonId)
             ->whereRaw('is_active = true')
             ->with(['breaks', 'vacations', 'salon.salonBreaks', 'salon.salonVacations'])
@@ -324,43 +332,20 @@ class AppointmentService
         }
 
         foreach ($staffMembers as $staff) {
-            // Check working hours for this day
             $workingHours = $staff->working_hours[$dayOfWeek] ?? null;
             if (!$workingHours || !$workingHours['is_working']) {
                 continue;
             }
 
-            // Check for salon vacations
-            $salonVacation = $staff->salon->salonVacations()
-                ->whereRaw('is_active = true')
-                ->where(function ($query) use ($isoDate) {
-                    $query->whereDate('start_date', '<=', $isoDate)
-                          ->whereDate('end_date', '>=', $isoDate);
-                })->exists();
-
-            if ($salonVacation) {
+            if ($this->isStaffOnVacation($staff, $isoDate)) {
                 continue;
             }
 
-            // Check for staff vacations
-            $staffVacation = $staff->vacations()
-                ->whereRaw('is_active = true')
-                ->where(function ($query) use ($isoDate) {
-                    $query->whereDate('start_date', '<=', $isoDate)
-                          ->whereDate('end_date', '>=', $isoDate);
-                })->exists();
-
-            if ($staffVacation) {
-                continue;
-            }
-
-            // If specific time is requested
             if ($time) {
                 if ($this->isStaffAvailable($staff, $isoDate, $time, $duration)) {
                     return true;
                 }
             } else {
-                // Check if any slot is available
                 $slots = $this->getAvailableSlots($staff, $isoDate, $duration);
                 if (!empty($slots)) {
                     return true;
@@ -382,25 +367,86 @@ class AppointmentService
     public function getAvailableSalonIds(string $date, ?string $time = null, int $duration = 60): array
     {
         $isoDate = $this->toIsoDate($date);
-        $dayOfWeek = strtolower(Carbon::parse($isoDate)->format('l'));
+        $cacheKey = 'available_salon_ids:' . md5(json_encode([$isoDate, $time, $duration]));
 
-        // Get all salons that have at least one staff working on this day
-        $potentialSalonIds = Staff::whereRaw('is_active = true')
-            ->whereNotNull("working_hours->{$dayOfWeek}")
-            ->whereJsonContains("working_hours->{$dayOfWeek}->is_working", true)
-            ->distinct()
-            ->pluck('salon_id')
-            ->toArray();
+        return Cache::remember($cacheKey, 60, function () use ($isoDate, $time, $duration) {
+            $dayOfWeek = strtolower(Carbon::parse($isoDate)->format('l'));
 
-        $availableSalonIds = [];
+            $staffMembers = Staff::whereRaw('is_active = true')
+                ->whereNotNull("working_hours->{$dayOfWeek}")
+                ->whereJsonContains("working_hours->{$dayOfWeek}->is_working", true)
+                ->with(['breaks', 'vacations', 'salon.salonBreaks', 'salon.salonVacations'])
+                ->get()
+                ->groupBy('salon_id');
 
-        foreach ($potentialSalonIds as $salonId) {
-            if ($this->isSalonAvailable($salonId, $isoDate, $time, $duration)) {
-                $availableSalonIds[] = $salonId;
+            $availableSalonIds = [];
+
+            foreach ($staffMembers as $salonId => $salonStaff) {
+                foreach ($salonStaff as $staff) {
+                    if ($this->isStaffOnVacation($staff, $isoDate)) {
+                        continue;
+                    }
+
+                    if ($time) {
+                        if ($this->isStaffAvailable($staff, $isoDate, $time, $duration)) {
+                            $availableSalonIds[] = (int) $salonId;
+                            break;
+                        }
+                    } else {
+                        $slots = $this->getAvailableSlots($staff, $isoDate, $duration);
+                        if (!empty($slots)) {
+                            $availableSalonIds[] = (int) $salonId;
+                            break;
+                        }
+                    }
+                }
             }
+
+            return array_values(array_unique($availableSalonIds));
+        });
+    }
+
+    /**
+     * Check if staff or salon is on vacation for a date (uses eager-loaded relations when present).
+     */
+    private function isStaffOnVacation(Staff $staff, string $isoDate): bool
+    {
+        $salon = $staff->salon;
+        if (!$salon) {
+            return false;
         }
 
-        return $availableSalonIds;
+        if ($staff->relationLoaded('salon') && $salon->relationLoaded('salonVacations')) {
+            foreach ($salon->salonVacations as $vacation) {
+                if ($vacation->is_active && $vacation->isActiveFor($isoDate)) {
+                    return true;
+                }
+            }
+        } elseif ($salon->salonVacations()
+            ->whereRaw('is_active = true')
+            ->where(function ($query) use ($isoDate) {
+                $query->whereDate('start_date', '<=', $isoDate)
+                    ->whereDate('end_date', '>=', $isoDate);
+            })->exists()) {
+            return true;
+        }
+
+        if ($staff->relationLoaded('vacations')) {
+            foreach ($staff->vacations as $vacation) {
+                if ($vacation->is_active && $vacation->isActiveFor($isoDate)) {
+                    return true;
+                }
+            }
+        } elseif ($staff->vacations()
+            ->whereRaw('is_active = true')
+            ->where(function ($query) use ($isoDate) {
+                $query->whereDate('start_date', '<=', $isoDate)
+                    ->whereDate('end_date', '>=', $isoDate);
+            })->exists()) {
+            return true;
+        }
+
+        return false;
     }
 
     /**
@@ -413,47 +459,31 @@ class AppointmentService
      */
     public function getAvailableSlots(Staff $staff, string $date, int $duration): array
     {
+        $staff->loadMissing(['salon', 'breaks', 'vacations', 'salon.salonBreaks', 'salon.salonVacations']);
+
         // Convert date to ISO format for internal processing
         $isoDate = $this->toIsoDate($date);
 
         // Get day of week
         $dayOfWeek = strtolower(Carbon::parse($isoDate)->format('l'));
 
-        // Check working hours
-        $workingHours = $staff->working_hours[$dayOfWeek] ?? null;
-        if (!$workingHours || !$workingHours['is_working']) {
+        $window = $staff->getEffectiveHoursForDay($dayOfWeek);
+        if (!$window) {
             return [];
         }
+
+        $startTime = $window['start'];
+        $endTime = $window['end'];
 
         // Check for salon vacations
-        $salon = $staff->salon;
-        $salonVacation = $salon->salonVacations()
-            ->whereRaw('is_active = true')
-            ->where(function ($query) use ($isoDate) {
-                $query->whereDate('start_date', '<=', $isoDate)
-                      ->whereDate('end_date', '>=', $isoDate);
-            })->exists();
-
-        if ($salonVacation) {
-            return [];
-        }
-
-        // Check for staff vacations
-        $staffVacation = $staff->vacations()
-            ->whereRaw('is_active = true')
-            ->where(function ($query) use ($isoDate) {
-                $query->whereDate('start_date', '<=', $isoDate)
-                      ->whereDate('end_date', '>=', $isoDate);
-            })->exists();
-
-        if ($staffVacation) {
+        if ($this->isStaffOnVacation($staff, $isoDate)) {
             return [];
         }
 
         // Generate all possible time slots using salon's booking interval
-        $startTime = $workingHours['start'];
-        $endTime = $workingHours['end'];
-        $interval = $staff->salon->booking_slot_interval ?? 30;
+        $interval = $staff->relationLoaded('salon') && $staff->salon
+            ? ($staff->salon->booking_slot_interval ?? 30)
+            : 30;
         $allSlots = $this->generateTimeSlots($startTime, $endTime, $interval);
 
         // Filter slots that are actually available

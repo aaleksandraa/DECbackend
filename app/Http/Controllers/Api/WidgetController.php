@@ -36,6 +36,21 @@ class WidgetController extends Controller
     }
 
     /**
+     * Resolve widget API key from header or JSON body (never from query string).
+     */
+    private function resolveWidgetApiKey(Request $request): ?string
+    {
+        $headerKey = $request->header('X-Widget-Key');
+        if (is_string($headerKey) && $headerKey !== '') {
+            return $headerKey;
+        }
+
+        $bodyKey = $request->input('api_key') ?? $request->input('key');
+
+        return is_string($bodyKey) && $bodyKey !== '' ? $bodyKey : null;
+    }
+
+    /**
      * Find or create a guest user by email.
      * If user with email exists, return that user.
      * Otherwise, create a new guest user that can later claim their appointments when they register.
@@ -89,8 +104,7 @@ class WidgetController extends Controller
      */
     public function show(Request $request, string $salonSlug): JsonResponse
     {
-        // FIXED: Standardized to api_key
-        $apiKey = $request->query('api_key') ?? $request->query('key');
+        $apiKey = $this->resolveWidgetApiKey($request);
 
         if (!$apiKey) {
             return response()->json(['error' => 'API key is required'], 401);
@@ -211,8 +225,7 @@ class WidgetController extends Controller
      */
     public function availableSlots(Request $request): JsonResponse
     {
-        // FIXED: Standardized to api_key
-        $apiKey = $request->input('api_key') ?? $request->input('key');
+        $apiKey = $this->resolveWidgetApiKey($request);
 
         // FIXED: Use whereRaw for BOOLEAN columns (PostgreSQL strict typing)
         $widgetSetting = WidgetSetting::where('api_key', $apiKey)
@@ -279,8 +292,7 @@ class WidgetController extends Controller
      */
     public function availableDates(Request $request): JsonResponse
     {
-        // FIXED: Standardized to api_key
-        $apiKey = $request->input('api_key') ?? $request->input('key');
+        $apiKey = $this->resolveWidgetApiKey($request);
 
         // FIXED: Use whereRaw for BOOLEAN columns (PostgreSQL strict typing)
         $widgetSetting = WidgetSetting::where('api_key', $apiKey)
@@ -367,7 +379,7 @@ class WidgetController extends Controller
 
             // Check if staff is working on this day
             $staffHours = $staff->working_hours[$dayOfWeek] ?? null;
-            if (!$staffHours || !$staffHours['is_working']) {
+            if (!Staff::isDayWorking($staffHours) || !$staff->getEffectiveHoursForDay($dayOfWeek)) {
                 $unavailableDates[] = $isoDate;
                 continue;
             }
@@ -399,7 +411,7 @@ class WidgetController extends Controller
     public function book(Request $request): JsonResponse
     {
         // FIXED: Standardized to api_key (with fallback for backward compatibility)
-        $apiKey = $request->input('api_key') ?? $request->input('key');
+        $apiKey = $this->resolveWidgetApiKey($request);
 
         // FIXED: Use whereRaw for BOOLEAN columns (PostgreSQL strict typing)
         $widgetSetting = WidgetSetting::where('api_key', $apiKey)

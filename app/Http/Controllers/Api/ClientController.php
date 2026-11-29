@@ -150,19 +150,23 @@ class ClientController extends Controller
             return response()->json(['message' => 'Salon not found'], 404);
         }
 
-        $appointments = Appointment::with(['service', 'staff.user'])
+        $perPage = max(1, min((int) $request->input('per_page', 25), 100));
+        $page = max(1, (int) $request->input('page', 1));
+
+        $appointmentsQuery = Appointment::with(['service', 'staff.user'])
             ->where('client_id', $clientId)
             ->where('salon_id', $salonId)
             ->orderBy('date', 'desc')
-            ->orderBy('time', 'desc')
-            ->get();
+            ->orderBy('time', 'desc');
 
-        // Only expose a client's profile to a salon that the client has actually
-        // visited. Without this check any salon could probe arbitrary user IDs
-        // and harvest names/emails/phones (IDOR / PII enumeration).
-        if ($appointments->isEmpty()) {
+        $allForStats = (clone $appointmentsQuery)->get();
+
+        if ($allForStats->isEmpty()) {
             return response()->json(['message' => 'Client not found'], 404);
         }
+
+        $paginator = $appointmentsQuery->paginate($perPage, ['*'], 'page', $page);
+        $appointments = $paginator->getCollection();
 
         $client = User::find($clientId);
 
@@ -170,12 +174,12 @@ class ClientController extends Controller
             return response()->json(['message' => 'Client not found'], 404);
         }
 
-        $recognizedCompletedAppointments = $appointments->filter(
+        $recognizedCompletedAppointments = $allForStats->filter(
             fn (Appointment $appointment) => $appointment->isRecognizedCompleted()
         );
 
         $totalSpent = $recognizedCompletedAppointments->sum('total_price');
-        $totalAppointments = $appointments->where('status', '!=', 'cancelled')->count();
+        $totalAppointments = $allForStats->where('status', '!=', 'cancelled')->count();
 
         return response()->json([
             'client' => [
@@ -189,7 +193,7 @@ class ClientController extends Controller
             'stats' => [
                 'total_appointments' => $totalAppointments,
                 'completed_appointments' => $recognizedCompletedAppointments->count(),
-                'cancelled_appointments' => $appointments->where('status', 'cancelled')->count(),
+                'cancelled_appointments' => $allForStats->where('status', 'cancelled')->count(),
                 'total_spent' => $totalSpent,
             ],
             'appointments' => $appointments->map(function ($appointment) {
@@ -206,6 +210,12 @@ class ClientController extends Controller
                     'notes' => $appointment->notes,
                 ];
             }),
+            'meta' => [
+                'current_page' => $paginator->currentPage(),
+                'last_page' => $paginator->lastPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
         ]);
     }
 

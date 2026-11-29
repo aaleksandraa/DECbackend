@@ -7,7 +7,7 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (!filter_var(env('BOOKING_ENABLE_OVERLAP_EXCLUSION_CONSTRAINT', false), FILTER_VALIDATE_BOOLEAN)) {
+        if (!filter_var(config('booking.enable_overlap_exclusion_constraint', false), FILTER_VALIDATE_BOOLEAN)) {
             return;
         }
 

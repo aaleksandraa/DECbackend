@@ -25,7 +25,7 @@ class SitemapController extends Controller
      */
     public function index(): Response
     {
-        $content = Cache::remember('sitemap_index', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('index'), 3600, function () {
             $salonLastMod = Salon::max('updated_at');
             $staffLastMod = Staff::max('updated_at');
             $serviceLastMod = Service::max('updated_at');
@@ -50,7 +50,7 @@ class SitemapController extends Controller
      */
     public function static(): Response
     {
-        $content = Cache::remember('sitemap_static', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('static'), 3600, function () {
             $urls = [
                 // Homepage
                 ['loc' => $this->baseUrl, 'priority' => '1.0', 'changefreq' => 'daily'],
@@ -85,7 +85,7 @@ class SitemapController extends Controller
      */
     public function cities(): Response
     {
-        $content = Cache::remember('sitemap_cities', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('cities'), 3600, function () {
             $urls = [];
 
             // Get all unique cities from salons
@@ -170,7 +170,7 @@ class SitemapController extends Controller
      */
     public function salons(): Response
     {
-        $content = Cache::remember('sitemap_salons', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('salons'), 3600, function () {
             $urls = [];
 
             $salons = Salon::where('status', 'approved')
@@ -207,7 +207,7 @@ class SitemapController extends Controller
      */
     public function staff(): Response
     {
-        $content = Cache::remember('sitemap_staff', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('staff'), 3600, function () {
             $urls = [];
 
             $staffMembers = Staff::whereRaw('is_active = true')
@@ -251,7 +251,7 @@ class SitemapController extends Controller
      */
     public function services(): Response
     {
-        $content = Cache::remember('sitemap_services', 3600, function () {
+        $content = Cache::remember(SitemapCache::key('services'), 3600, function () {
             $urls = [];
 
             // Common service categories and keywords

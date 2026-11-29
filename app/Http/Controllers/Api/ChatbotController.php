@@ -3,10 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\ChatbotMessage;
-use App\Models\SocialIntegration;
-use App\Services\Chatbot\ConversationService;
-use App\Services\Chatbot\MetaService;
+use App\Jobs\ProcessMetaWebhookEvent;
+use App\Services\Chatbot\MetaInboundEventProcessor;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -14,8 +12,7 @@ use Illuminate\Support\Facades\Log;
 class ChatbotController extends Controller
 {
     public function __construct(
-        private ConversationService $conversationService,
-        private MetaService $metaService
+        private MetaInboundEventProcessor $eventProcessor
     ) {}
 
     /**
@@ -79,9 +76,8 @@ class ChatbotController extends Controller
         if (!config('chatbot.enabled')) {
             return response()->json([
                 'success' => true,
-                'processed' => 0,
+                'queued' => 0,
                 'skipped' => 0,
-                'failed' => 0,
                 'reason' => 'chatbot_disabled',
             ]);
         }
@@ -95,45 +91,27 @@ class ChatbotController extends Controller
         if (empty($events)) {
             return response()->json([
                 'success' => true,
-                'processed' => 0,
+                'queued' => 0,
                 'skipped' => 0,
-                'failed' => 0,
             ]);
         }
 
-        $processed = 0;
-        $skipped = 0;
-        $failed = 0;
+        $queued = 0;
 
         foreach ($events as $event) {
-            try {
-                $status = $this->processInboundEvent($event, $verifyWebhookSignature, true);
-                if ($status === 'processed') {
-                    $processed++;
-                } elseif ($status === 'failed') {
-                    $failed++;
-                } else {
-                    $skipped++;
-                }
-            } catch (\Throwable $e) {
-                $failed++;
-                Log::error('Webhook event processing failed', [
-                    'event' => $event,
-                    'error' => $e->getMessage(),
-                ]);
-            }
+            ProcessMetaWebhookEvent::dispatch($event, $verifyWebhookSignature);
+            $queued++;
         }
 
         return response()->json([
             'success' => true,
-            'processed' => $processed,
-            'skipped' => $skipped,
-            'failed' => $failed,
+            'queued' => $queued,
         ]);
     }
 
     /**
      * Legacy endpoint for n8n compatibility.
+     * Backend sends Meta replies directly; access tokens are never returned.
      * POST /api/v1/chatbot/message
      */
     public function processMessage(Request $request): JsonResponse
@@ -158,16 +136,17 @@ class ChatbotController extends Controller
         ]);
 
         try {
-            $status = $this->processInboundEvent([
+            $result = $this->eventProcessor->process([
                 'recipient_id' => $validated['recipient_id'],
                 'thread_id' => $validated['thread_id'],
                 'sender_psid' => $validated['sender_psid'],
                 'message_text' => $validated['message_text'],
                 'platform' => $validated['platform'],
+                'source' => 'n8n',
                 'meta_payload' => $validated['meta_payload'] ?? [],
-            ], false, false);
+            ], false, true);
 
-            if (!is_array($status)) {
+            if (!is_array($result)) {
                 return response()->json([
                     'success' => false,
                     'error' => 'Message skipped',
@@ -176,7 +155,7 @@ class ChatbotController extends Controller
 
             return response()->json([
                 'success' => true,
-                'data' => $status,
+                'data' => $result,
             ]);
         } catch (\Throwable $e) {
             Log::error('Chatbot message processing failed', [
@@ -192,106 +171,6 @@ class ChatbotController extends Controller
                 'message' => config('app.debug') ? $e->getMessage() : 'Internal server error',
             ], 500);
         }
-    }
-
-    /**
-     * Process one normalized inbound event.
-     *
-     * @return string|array Returns:
-     * - 'processed' | 'skipped' | 'failed' for webhook mode ($sendReply = true)
-     * - result payload array for legacy /message mode ($sendReply = false)
-     */
-    private function processInboundEvent(
-        array $event,
-        bool $markWebhookVerified,
-        bool $sendReply
-    ): string|array {
-        $messageId = (string) data_get($event, 'meta_payload.message_id', '');
-        if (
-            $messageId !== ''
-            && ChatbotMessage::query()
-                ->where('direction', ChatbotMessage::DIRECTION_INBOUND)
-                ->where('meta_message_id', $messageId)
-                ->exists()
-        ) {
-            return 'skipped';
-        }
-
-        $integration = $this->resolveIntegration(
-            (string) ($event['recipient_id'] ?? ''),
-            (string) ($event['platform'] ?? 'facebook')
-        );
-
-        if (!$integration) {
-            Log::warning('No integration found for inbound event', [
-                'recipient_id' => $event['recipient_id'] ?? null,
-                'platform' => $event['platform'] ?? null,
-            ]);
-
-            return 'skipped';
-        }
-
-        if ($markWebhookVerified && (!$integration->webhook_verified || !$integration->last_verified_at)) {
-            $integration->update([
-                'webhook_verified' => true,
-                'last_verified_at' => now(),
-            ]);
-        }
-
-        $salon = $integration->salon;
-        if (!$salon || !$integration->shouldAutoReply()) {
-            return 'skipped';
-        }
-
-        $integration->markMessageReceived();
-
-        $result = $this->conversationService->processMessage(
-            salon: $salon,
-            threadId: (string) $event['thread_id'],
-            senderPsid: (string) $event['sender_psid'],
-            messageText: (string) $event['message_text'],
-            metaPayload: array_merge(
-                (array) ($event['meta_payload'] ?? []),
-                [
-                    'platform' => $event['platform'] ?? 'facebook',
-                    'source' => $sendReply ? 'meta_webhook' : 'n8n',
-                    'recipient_id' => $event['recipient_id'] ?? null,
-                    'social_integration_id' => $integration->id,
-                ]
-            )
-        );
-
-        if (!$sendReply) {
-            return array_merge($result, [
-                'access_token' => $integration->access_token,
-                'salon_id' => $salon->id,
-            ]);
-        }
-
-        $responseText = trim((string) ($result['response_text'] ?? ''));
-        if ($responseText === '') {
-            return 'processed';
-        }
-
-        $sendResult = $this->metaService->sendMessage(
-            (string) $event['sender_psid'],
-            $responseText,
-            (string) $integration->access_token,
-            (string) ($integration->connection_mode ?? SocialIntegration::CONNECTION_MODE_FACEBOOK_PAGE),
-            $integration->ig_business_account_id
-        );
-
-        $conversationId = isset($result['conversation_id']) ? (int) $result['conversation_id'] : null;
-        if ($conversationId) {
-            $this->trackOutboundDelivery(
-                conversationId: $conversationId,
-                responseText: $responseText,
-                action: isset($result['action']) ? (string) $result['action'] : null,
-                sendResult: $sendResult
-            );
-        }
-
-        return $sendResult['success'] ?? false ? 'processed' : 'failed';
     }
 
     /**
@@ -382,7 +261,6 @@ class ChatbotController extends Controller
             'platform' => $platform,
             'meta_payload' => [
                 'message_id' => $messageId !== '' ? $messageId : null,
-                'raw_event' => $event,
             ],
         ];
     }
@@ -432,59 +310,8 @@ class ChatbotController extends Controller
             'platform' => $platform,
             'meta_payload' => [
                 'message_id' => $messageId !== '' ? $messageId : null,
-                'raw_change' => $change,
             ],
         ];
-    }
-
-    private function resolveIntegration(string $recipientId, string $platform): ?SocialIntegration
-    {
-        if ($recipientId === '') {
-            return null;
-        }
-
-        return SocialIntegration::active()
-            ->autoReplyEnabled()
-            ->forPlatform($platform)
-            ->where(function ($query) use ($recipientId) {
-                $query->where('fb_page_id', $recipientId)
-                    ->orWhere('ig_business_account_id', $recipientId);
-            })
-            ->with('salon')
-            ->first();
-    }
-
-    private function trackOutboundDelivery(
-        int $conversationId,
-        string $responseText,
-        ?string $action,
-        array $sendResult
-    ): void {
-        $message = ChatbotMessage::query()
-            ->where('conversation_id', $conversationId)
-            ->where('direction', ChatbotMessage::DIRECTION_OUTBOUND)
-            ->orderByDesc('id')
-            ->first();
-
-        if (!$message || trim((string) $message->message_text) !== trim($responseText)) {
-            $message = ChatbotMessage::createOutbound(
-                $conversationId,
-                $responseText,
-                $action,
-                true
-            );
-        }
-
-        if ($sendResult['success'] ?? false) {
-            $message->markAsSent((string) ($sendResult['message_id'] ?? null));
-            return;
-        }
-
-        $message->markAsFailed((string) ($sendResult['error'] ?? 'Meta send failed'));
-        Log::error('Meta API send message failed', [
-            'conversation_id' => $conversationId,
-            'error' => $sendResult['error'] ?? 'unknown',
-        ]);
     }
 
     /**

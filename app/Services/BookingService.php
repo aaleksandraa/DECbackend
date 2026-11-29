@@ -59,6 +59,46 @@ class BookingService
     }
 
     /**
+     * Verify that a requested slot is still bookable before final confirmation.
+     */
+    public function isSlotAvailable(
+        int $salonId,
+        int $serviceId,
+        string $date,
+        string $time,
+        ?int $staffId = null
+    ): bool {
+        $normalizedDate = $this->normalizeDate($date);
+        $normalizedTime = $this->normalizeTime($time);
+        $service = Service::where('salon_id', $salonId)->where('is_active', true)->find($serviceId);
+
+        if (!$service) {
+            return false;
+        }
+
+        if ($staffId) {
+            $staff = Staff::where('id', $staffId)
+                ->where('salon_id', $salonId)
+                ->whereRaw('is_active = true')
+                ->whereHas('services', fn ($query) => $query->where('services.id', $serviceId))
+                ->with(['breaks', 'vacations', 'salon.salonBreaks', 'salon.salonVacations'])
+                ->first();
+
+            if (!$staff) {
+                return false;
+            }
+
+            $slots = $this->appointmentService->getAvailableSlots($staff, $normalizedDate, (int) $service->duration);
+
+            return in_array($normalizedTime, $slots, true);
+        }
+
+        $availability = $this->getAvailability($salonId, $serviceId, $normalizedDate);
+
+        return in_array($normalizedTime, $availability['slots'] ?? [], true);
+    }
+
+    /**
      * Central create path for web, manual, public, widget and chatbot bookings.
      */
     public function createAppointment(array $data, array $options = []): Appointment

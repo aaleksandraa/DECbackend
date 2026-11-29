@@ -57,3 +57,22 @@ Schedule::command('appointments:complete-expired')
     ->onFailure(function () {
         \Illuminate\Support\Facades\Log::error('Auto-complete expired appointments command failed');
     });
+
+// Meta token expiry monitoring for social integrations
+Schedule::command('chatbot:refresh-tokens --days=14')
+    ->dailyAt('08:30')
+    ->timezone('Europe/Sarajevo')
+    ->name('chatbot-refresh-meta-tokens')
+    ->withoutOverlapping()
+    ->onFailure(function () {
+        \Illuminate\Support\Facades\Log::error('Meta token refresh command failed');
+    });
+
+Schedule::command('chatbot:monitor-tokens --days=5')
+    ->dailyAt('09:00')
+    ->timezone('Europe/Sarajevo')
+    ->name('chatbot-monitor-meta-tokens')
+    ->withoutOverlapping()
+    ->onFailure(function () {
+        \Illuminate\Support\Facades\Log::error('Meta token monitoring command failed');
+    });

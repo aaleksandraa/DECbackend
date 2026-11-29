@@ -245,26 +245,50 @@ class SocialIntegration extends Model
      */
     public function shouldAutoReply(): bool
     {
-        if (!$this->salon?->social_integrations_enabled || !$this->salon?->chatbot_enabled) {
+        if (!$this->canProcessInbound()) {
             return false;
         }
 
-        // Must be enabled
         if (!$this->auto_reply_enabled) {
             return false;
         }
 
-        // Must be active
+        if ($this->business_hours_only && !$this->salon->isWithinBusinessHours()) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether inbound webhook events should be processed for this integration.
+     */
+    public function canProcessInbound(): bool
+    {
+        if (!$this->salon?->social_integrations_enabled || !$this->salon?->chatbot_enabled) {
+            return false;
+        }
+
         if ($this->status !== 'active') {
             return false;
         }
 
-        // If business hours only, check salon hours
-        if ($this->business_hours_only) {
-            return $this->salon->isWithinBusinessHours();
+        if ($this->isTokenExpired()) {
+            return false;
         }
 
         return true;
+    }
+
+    /**
+     * Whether auto-reply is blocked only because of business-hours settings.
+     */
+    public function isBlockedByBusinessHoursOnly(): bool
+    {
+        return $this->canProcessInbound()
+            && $this->auto_reply_enabled
+            && $this->business_hours_only
+            && !$this->salon->isWithinBusinessHours();
     }
 
     /**

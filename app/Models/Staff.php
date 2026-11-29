@@ -183,6 +183,12 @@ class Staff extends Model
             }
         });
 
+        static::saving(function (Staff $staff) {
+            if ($staff->isDirty('working_hours') && is_array($staff->working_hours)) {
+                $staff->working_hours = $staff->normalizeWorkingHoursArray($staff->working_hours);
+            }
+        });
+
         static::saved(function () {
             SitemapCache::clearAll();
         });
@@ -212,6 +218,104 @@ class Staff extends Model
     }
 
     /**
+     * Normalize wall-clock time to HH:MM for comparisons.
+     */
+    public static function normalizeTime(?string $time): ?string
+    {
+        if ($time === null || $time === '') {
+            return null;
+        }
+
+        $time = trim((string) $time);
+        if (!preg_match('/^(\d{1,2}):(\d{2})/', $time, $matches)) {
+            return null;
+        }
+
+        return sprintf('%02d:%02d', (int) $matches[1], (int) $matches[2]);
+    }
+
+    /**
+     * Interpret is_working from JSON (bool, 0/1, "true"/"false").
+     */
+    public static function isDayWorking(?array $dayHours): bool
+    {
+        if (!is_array($dayHours)) {
+            return false;
+        }
+
+        $flag = $dayHours['is_working'] ?? false;
+        if (is_string($flag)) {
+            return filter_var($flag, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        }
+
+        return (bool) $flag;
+    }
+
+    /**
+     * Effective booking window for a day: intersection of salon and staff hours.
+     *
+     * @return array{start: string, end: string}|null
+     */
+    public function getEffectiveHoursForDay(string $dayOfWeek): ?array
+    {
+        $dayOfWeek = strtolower($dayOfWeek);
+        $this->loadMissing('salon');
+
+        $salonHours = $this->salon?->getNormalizedDayHours($dayOfWeek);
+        if (!$salonHours) {
+            return null;
+        }
+
+        $staffHours = $this->working_hours[$dayOfWeek] ?? null;
+        if (!self::isDayWorking($staffHours)) {
+            return null;
+        }
+
+        $staffStart = self::normalizeTime($staffHours['start'] ?? null);
+        $staffEnd = self::normalizeTime($staffHours['end'] ?? null);
+        if (!$staffStart || !$staffEnd) {
+            return null;
+        }
+
+        $effectiveStart = max($salonHours['open'], $staffStart);
+        $effectiveEnd = min($salonHours['close'], $staffEnd);
+
+        if (strtotime($effectiveStart) >= strtotime($effectiveEnd)) {
+            return null;
+        }
+
+        return [
+            'start' => $effectiveStart,
+            'end' => $effectiveEnd,
+        ];
+    }
+
+    /**
+     * Normalize the working_hours payload before persistence.
+     */
+    public function normalizeWorkingHoursArray(array $workingHours): array
+    {
+        $normalized = [];
+        foreach ($workingHours as $day => $dayHours) {
+            if (!is_array($dayHours)) {
+                continue;
+            }
+
+            $isWorking = self::isDayWorking($dayHours);
+            $start = self::normalizeTime($dayHours['start'] ?? null) ?? '09:00';
+            $end = self::normalizeTime($dayHours['end'] ?? null) ?? '17:00';
+
+            $normalized[$day] = [
+                'start' => $start,
+                'end' => $end,
+                'is_working' => $isWorking,
+            ];
+        }
+
+        return $normalized;
+    }
+
+    /**
      * Get the avatar URL attribute.
      */
     public function getAvatarUrlAttribute(): ?string
@@ -236,15 +340,19 @@ class Staff extends Model
         // Convert date to day of week
         $dayOfWeek = strtolower(date('l', strtotime($isoDate)));
 
-        // Check working hours
-        $workingHours = $this->working_hours[$dayOfWeek] ?? null;
-        if (!$workingHours || !$workingHours['is_working']) {
+        $this->loadMissing(['salon', 'salon.salonBreaks', 'salon.salonVacations', 'breaks', 'vacations']);
+
+        $window = $this->getEffectiveHoursForDay($dayOfWeek);
+        if (!$window) {
             return false;
         }
 
-        // Check if time is within working hours
-        $startTime = strtotime($workingHours['start']);
-        $endTime = strtotime($workingHours['end']);
+        $effectiveStart = $window['start'];
+        $effectiveEnd = $window['end'];
+
+        // Check if time is within the salon/staff window
+        $startTime = strtotime($effectiveStart);
+        $endTime = strtotime($effectiveEnd);
         $appointmentTime = strtotime($time);
         $appointmentEndTime = strtotime("+{$duration} minutes", $appointmentTime);
 

@@ -11,6 +11,7 @@ use App\Models\Salon;
 use App\Models\Service;
 use App\Models\Staff;
 use App\Services\AppointmentService;
+use App\Services\CacheService;
 use App\Services\BookingService;
 use App\Services\NotificationService;
 use App\Services\SalonService;
@@ -120,7 +121,7 @@ class PublicController extends Controller
         return response()->json([
             'cities' => $cities,
             'total' => $cities->count(),
-        ]);
+        ])->header('Cache-Control', 'public, max-age=300');
     }
 
     /**
@@ -185,6 +186,12 @@ class PublicController extends Controller
     /**
      * Normalize text for search (remove Croatian diacritics)
      */
+    private function isValidSearchDate(string $date): bool
+    {
+        return preg_match('/^\d{2}\.\d{2}\.\d{4}$/', $date) === 1
+            || preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) === 1;
+    }
+
     private function normalizeText(string $text): string
     {
         $replacements = [
@@ -345,8 +352,8 @@ class PublicController extends Controller
      */
     public function search(Request $request): JsonResponse
     {
-        // Create cache key from request parameters
-        $cacheKey = 'search:' . md5(json_encode($request->all()));
+        // Create cache key from request parameters and global search version
+        $cacheKey = 'search:v' . CacheService::searchCacheVersion() . ':' . md5(json_encode($request->all()));
 
         // Cache for 10 minutes for category searches (no date/time), 2 minutes for others
         // Skip cache if date/time filters are present (real-time availability)
@@ -371,32 +378,33 @@ class PublicController extends Controller
 
         // Filter by date and time availability
         if ($request->filled('date') || $request->filled('time')) {
-            // Use today's date if only time is specified
             $date = $request->filled('date') ? $request->date : now()->format('d.m.Y');
             $time = $request->filled('time') ? $request->time : null;
             $duration = $request->filled('duration') ? (int) $request->duration : 60;
 
-            // Get salon IDs that have availability
-            $availableSalonIds = $this->appointmentService->getAvailableSalonIds($date, $time, $duration);
+            $dateIsValid = $this->isValidSearchDate($date);
 
-            if (empty($availableSalonIds)) {
-                // No salons available, return empty result
-                return response()->json([
-                    'salons' => [],
-                    'filters' => [
-                        'applied' => $request->only(['q', 'city', 'service', 'min_rating', 'audience', 'date', 'time']),
-                        'available_cities' => $this->getAvailableCities(),
-                    ],
-                    'meta' => [
-                        'current_page' => 1,
-                        'last_page' => 1,
-                        'per_page' => $request->per_page ?? 12,
-                        'total' => 0,
-                    ],
-                ]);
+            if ($dateIsValid) {
+                $availableSalonIds = $this->appointmentService->getAvailableSalonIds($date, $time, $duration);
+
+                if (empty($availableSalonIds)) {
+                    return response()->json([
+                        'salons' => [],
+                        'filters' => [
+                            'applied' => $request->only(['q', 'city', 'service', 'min_rating', 'audience', 'date', 'time']),
+                            'available_cities' => $this->getAvailableCities(),
+                        ],
+                        'meta' => [
+                            'current_page' => 1,
+                            'last_page' => 1,
+                            'per_page' => $request->per_page ?? 12,
+                            'total' => 0,
+                        ],
+                    ]);
+                }
+
+                $query->whereIn('id', $availableSalonIds);
             }
-
-            $query->whereIn('id', $availableSalonIds);
         }
 
         // Search by name with fuzzy matching for Croatian diacritics

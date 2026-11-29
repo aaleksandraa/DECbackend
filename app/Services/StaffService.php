@@ -111,7 +111,15 @@ class StaffService
                 $staff->services()->sync($data['service_ids']);
             }
 
-            return $staff;
+            $staff->load('salon');
+            if ($staff->salon) {
+                \App\Services\CacheService::invalidateSalon(
+                    (int) $staff->salon_id,
+                    $staff->salon->slug
+                );
+            }
+
+            return $staff->fresh(['services', 'breaks', 'vacations', 'salon']);
         });
     }
 

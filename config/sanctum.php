@@ -61,7 +61,22 @@ return [
     |
     */
 
-    'expiration' => 60 * 24 * 7, // 7 days
+    // When null, each token uses its own expires_at (mobile: none; web: web_token_expiration).
+    'expiration' => env('SANCTUM_EXPIRATION') !== null
+        ? (int) env('SANCTUM_EXPIRATION')
+        : null,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Web SPA token lifetime (minutes)
+    |--------------------------------------------------------------------------
+    |
+    | Used for spa-cookie / spa-token personal access tokens and the spa_auth
+    | cookie max-age. Mobile tokens (mobile-app) are created without expiry.
+    |
+    */
+
+    'web_token_expiration' => (int) env('SANCTUM_WEB_TOKEN_EXPIRATION_MINUTES', 60 * 24 * 7),
 
     /*
     |--------------------------------------------------------------------------
@@ -90,7 +105,7 @@ return [
     'middleware' => [
         'authenticate_session' => Laravel\Sanctum\Http\Middleware\AuthenticateSession::class,
         'encrypt_cookies' => Illuminate\Cookie\Middleware\EncryptCookies::class,
-        'validate_csrf_token' => Illuminate\Foundation\Http\Middleware\ValidateCsrfToken::class,
+        'validate_csrf_token' => App\Http\Middleware\VerifyCsrfToken::class,
     ],
 
 ];

@@ -54,9 +54,12 @@ class ThrottleRequests
     protected function buildTooManyAttemptsResponse(string $key, int $maxAttempts): Response
     {
         $retryAfter = $this->limiter->availableIn($key);
+        $waitMessage = $retryAfter < 60
+            ? 'Previše zahtjeva. Pokušajte ponovo za ' . $retryAfter . ' sekundi.'
+            : 'Previše zahtjeva. Pokušajte ponovo za ' . (int) ceil($retryAfter / 60) . ' minuta.';
 
         return response()->json([
-            'message' => 'Previše zahtjeva. Pokušajte ponovo za ' . ceil($retryAfter / 60) . ' minuta.',
+            'message' => $waitMessage,
             'retry_after' => $retryAfter,
         ], 429)->withHeaders([
             'Retry-After' => $retryAfter,
