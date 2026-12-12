@@ -115,6 +115,22 @@ class Staff extends Model
     }
 
     /**
+     * External calendar connections (Google, etc.).
+     */
+    public function calendarConnections(): HasMany
+    {
+        return $this->hasMany(StaffCalendarConnection::class);
+    }
+
+    /**
+     * Mapped external calendar events for appointments.
+     */
+    public function appointmentCalendarEvents(): HasMany
+    {
+        return $this->hasMany(AppointmentCalendarEvent::class);
+    }
+
+    /**
      * Get the reviews for the staff member.
      */
     public function reviews(): HasMany
@@ -193,8 +209,30 @@ class Staff extends Model
             SitemapCache::clearAll();
         });
 
-        static::deleted(function () {
+        static::deleted(function (Staff $staff) {
             SitemapCache::clearAll();
+
+            $connections = StaffCalendarConnection::query()
+                ->where('staff_id', $staff->id)
+                ->get();
+
+            if ($connections->isEmpty()) {
+                return;
+            }
+
+            try {
+                $syncService = app(\App\Services\GoogleCalendarSyncService::class);
+                foreach ($connections as $connection) {
+                    $syncService->disconnect($connection, deleteRemoteEvents: true);
+                }
+            } catch (\Throwable $e) {
+                \Log::warning('Failed to cleanup staff calendar connections on delete', [
+                    'staff_id' => $staff->id,
+                    'error' => $e->getMessage(),
+                ]);
+                StaffCalendarConnection::query()->where('staff_id', $staff->id)->delete();
+                AppointmentCalendarEvent::query()->where('staff_id', $staff->id)->delete();
+            }
         });
 
         static::restored(function () {

@@ -7,6 +7,8 @@ use App\Http\Middleware\InjectSanctumBearerFromCookie;
 use App\Http\Controllers\Api\AppointmentController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CalendarFeedController;
+use App\Http\Controllers\Api\GoogleCalendarController;
+use App\Http\Controllers\Api\SalonCalendarSyncController;
 use App\Http\Controllers\Api\ChatbotController;
 use App\Http\Controllers\Api\ClientController;
 use App\Http\Controllers\Api\DashboardController;
@@ -144,6 +146,9 @@ Route::prefix('v1')->group(function () {
                 ->middleware('signed');
             Route::get('/calendar/staff/{token}.ics', [CalendarFeedController::class, 'staffFeed']);
 
+            // Google Calendar OAuth callback (no auth — state is validated server-side)
+            Route::get('/calendar/google/callback', [GoogleCalendarController::class, 'callback']);
+
             // Sitemap for SEO
             Route::get('/sitemap', [PublicController::class, 'sitemap']);
 
@@ -260,6 +265,14 @@ Route::prefix('v1')->group(function () {
         Route::put('/staff/me/settings', [StaffController::class, 'updateOwnSettings']);
         Route::get('/staff/me/calendar-links', [CalendarFeedController::class, 'myLinks']);
         Route::post('/staff/me/calendar-links/regenerate', [CalendarFeedController::class, 'regenerate']);
+        Route::get('/staff/me/calendar/google/connect', [GoogleCalendarController::class, 'connect']);
+        Route::get('/staff/me/calendar/google/status', [GoogleCalendarController::class, 'status']);
+        Route::post('/staff/me/calendar/google/disconnect', [GoogleCalendarController::class, 'disconnect']);
+        Route::post('/staff/me/calendar/google/sync-now', [GoogleCalendarController::class, 'syncNow']);
+
+        // Salon owner: overview of staff calendar sync (ICS links + Google status)
+        Route::get('/salon/calendar-sync', [SalonCalendarSyncController::class, 'index']);
+        Route::post('/salon/calendar-sync/staff/{staff}/regenerate', [SalonCalendarSyncController::class, 'regenerate']);
 
         // Service routes - reorder must come BEFORE {service} parameter routes
         Route::post('/salons/{salon}/services', [ServiceController::class, 'store']);

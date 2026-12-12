@@ -2,7 +2,9 @@
 
 namespace App\Observers;
 
+use App\Jobs\SyncAppointmentToGoogleCalendar;
 use App\Models\Appointment;
+use App\Models\StaffCalendarConnection;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -37,6 +39,7 @@ class AppointmentObserver
     public function saved(Appointment $appointment): void
     {
         $this->clearAvailabilityCache($appointment);
+        $this->dispatchGoogleCalendarSync($appointment, 'upsert');
     }
 
     /**
@@ -46,6 +49,7 @@ class AppointmentObserver
     public function deleted(Appointment $appointment): void
     {
         $this->clearAvailabilityCache($appointment);
+        $this->dispatchGoogleCalendarSync($appointment, 'delete');
     }
 
     /**
@@ -125,5 +129,27 @@ class AppointmentObserver
         $versionKey = "salon_analytics_version_{$salonId}";
         $currentVersion = (int) Cache::get($versionKey, 1);
         Cache::forever($versionKey, $currentVersion + 1);
+    }
+
+    /**
+     * Queue one-way Google Calendar sync when staff has an active connection.
+     */
+    private function dispatchGoogleCalendarSync(Appointment $appointment, string $action): void
+    {
+        if (!$appointment->id || !$appointment->staff_id) {
+            return;
+        }
+
+        $hasConnection = StaffCalendarConnection::query()
+            ->where('staff_id', $appointment->staff_id)
+            ->where('provider', StaffCalendarConnection::PROVIDER_GOOGLE)
+            ->where('status', StaffCalendarConnection::STATUS_ACTIVE)
+            ->exists();
+
+        if (!$hasConnection) {
+            return;
+        }
+
+        SyncAppointmentToGoogleCalendar::dispatch((int) $appointment->id, $action);
     }
 }

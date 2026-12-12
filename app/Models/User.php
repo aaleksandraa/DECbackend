@@ -208,4 +208,37 @@ class User extends Authenticatable implements MustVerifyEmail
     {
         $this->notify(new \App\Notifications\VerifyEmail);
     }
+
+    protected static function booted(): void
+    {
+        static::deleting(function (User $user) {
+            $staff = $user->staffProfile;
+            if (!$staff) {
+                return;
+            }
+
+            $connections = StaffCalendarConnection::query()
+                ->where('staff_id', $staff->id)
+                ->get();
+
+            if ($connections->isEmpty()) {
+                return;
+            }
+
+            try {
+                $syncService = app(\App\Services\GoogleCalendarSyncService::class);
+                foreach ($connections as $connection) {
+                    $syncService->disconnect($connection, deleteRemoteEvents: true);
+                }
+            } catch (\Throwable $e) {
+                \Log::warning('Failed to cleanup calendar connections on user delete', [
+                    'user_id' => $user->id,
+                    'staff_id' => $staff->id,
+                    'error' => $e->getMessage(),
+                ]);
+                StaffCalendarConnection::query()->where('staff_id', $staff->id)->delete();
+                AppointmentCalendarEvent::query()->where('staff_id', $staff->id)->delete();
+            }
+        });
+    }
 }

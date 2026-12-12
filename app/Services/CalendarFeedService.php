@@ -109,6 +109,58 @@ class CalendarFeedService
      */
     private function buildEvent(Staff $staff, Appointment $appointment, Collection $serviceNameMap, string $timezone): ?string
     {
+        $payload = $this->buildEventPayload($staff, $appointment, $serviceNameMap, $timezone);
+        if ($payload === null) {
+            return null;
+        }
+
+        $status = match ($appointment->status) {
+            'cancelled' => 'CANCELLED',
+            'pending' => 'TENTATIVE',
+            default => 'CONFIRMED',
+        };
+        $transparency = $appointment->status === 'cancelled' ? 'TRANSPARENT' : 'OPAQUE';
+        $sequence = $this->resolveEventSequence($appointment);
+        $lastModified = ($appointment->updated_at ?? now())->copy()->utc()->format('Ymd\THis\Z');
+
+        $event = "BEGIN:VEVENT\r\n";
+        $event .= "UID:{$payload['uid']}\r\n";
+        $event .= "DTSTAMP:" . now()->utc()->format('Ymd\THis\Z') . "\r\n";
+        $event .= "LAST-MODIFIED:{$lastModified}\r\n";
+        $event .= "SEQUENCE:{$sequence}\r\n";
+        $event .= "DTSTART:" . $payload['start_utc']->format('Ymd\THis\Z') . "\r\n";
+        $event .= "DTEND:" . $payload['end_utc']->format('Ymd\THis\Z') . "\r\n";
+        $event .= "SUMMARY:" . $this->escapeIcsText($payload['summary']) . "\r\n";
+        $event .= "DESCRIPTION:" . $this->escapeIcsText($payload['description']) . "\r\n";
+        $event .= "LOCATION:" . $this->escapeIcsText($payload['location']) . "\r\n";
+        $event .= "STATUS:{$status}\r\n";
+        $event .= "TRANSP:{$transparency}\r\n";
+        $event .= "END:VEVENT\r\n";
+
+        return $event;
+    }
+
+    /**
+     * Shared event payload for ICS and Google Calendar sync.
+     *
+     * @return array{
+     *   uid: string,
+     *   summary: string,
+     *   description: string,
+     *   location: string,
+     *   start: Carbon,
+     *   end: Carbon,
+     *   start_utc: Carbon,
+     *   end_utc: Carbon,
+     *   service_name: string
+     * }|null
+     */
+    public function buildEventPayload(
+        Staff $staff,
+        Appointment $appointment,
+        ?Collection $serviceNameMap = null,
+        string $timezone = 'Europe/Sarajevo'
+    ): ?array {
         $dateString = $appointment->date instanceof Carbon
             ? $appointment->date->format('Y-m-d')
             : (string) $appointment->date;
@@ -136,18 +188,10 @@ class CalendarFeedService
             $end = $start->copy()->addMinutes($fallbackDuration);
         }
 
-        $startUtc = $start->copy()->utc();
-        $endUtc = $end->copy()->utc();
-
-        $serviceName = $this->resolveServiceName($appointment, $serviceNameMap);
+        $map = $serviceNameMap ?? collect();
+        $serviceName = $this->resolveServiceName($appointment, $map);
         $salonName = $appointment->salon?->name ?? $staff->salon?->name ?? 'Salon';
         $summary = "{$serviceName} - {$salonName}";
-
-        $status = match ($appointment->status) {
-            'cancelled' => 'CANCELLED',
-            'pending' => 'TENTATIVE',
-            default => 'CONFIRMED',
-        };
 
         $descriptionLines = [
             "Usluga: {$serviceName}",
@@ -161,30 +205,47 @@ class CalendarFeedService
             $descriptionLines[] = 'Napomena: ' . $appointment->notes;
         }
 
-        $description = implode("\n", $descriptionLines);
         $location = trim(
             ($appointment->salon?->name ?? '') .
             ($appointment->salon?->address ? ', ' . $appointment->salon?->address : '') .
             ($appointment->salon?->city ? ', ' . $appointment->salon?->city : '')
         );
 
-        $uid = "frizerino-staff-{$staff->id}-appointment-{$appointment->id}@frizerino.com";
-        $lastModified = ($appointment->updated_at ?? now())->copy()->utc()->format('Ymd\THis\Z');
+        return [
+            'uid' => $this->buildEventUid($staff, $appointment),
+            'summary' => $summary,
+            'description' => implode("\n", $descriptionLines),
+            'location' => $location,
+            'start' => $start,
+            'end' => $end,
+            'start_utc' => $start->copy()->utc(),
+            'end_utc' => $end->copy()->utc(),
+            'service_name' => $serviceName,
+        ];
+    }
 
-        $event = "BEGIN:VEVENT\r\n";
-        $event .= "UID:{$uid}\r\n";
-        $event .= "DTSTAMP:" . now()->utc()->format('Ymd\THis\Z') . "\r\n";
-        $event .= "LAST-MODIFIED:{$lastModified}\r\n";
-        $event .= "DTSTART:" . $startUtc->format('Ymd\THis\Z') . "\r\n";
-        $event .= "DTEND:" . $endUtc->format('Ymd\THis\Z') . "\r\n";
-        $event .= "SUMMARY:" . $this->escapeIcsText($summary) . "\r\n";
-        $event .= "DESCRIPTION:" . $this->escapeIcsText($description) . "\r\n";
-        $event .= "LOCATION:" . $this->escapeIcsText($location) . "\r\n";
-        $event .= "STATUS:{$status}\r\n";
-        $event .= "TRANSP:OPAQUE\r\n";
-        $event .= "END:VEVENT\r\n";
+    /**
+     * Stable UID used by ICS subscriptions and Google event extended properties.
+     */
+    public function buildEventUid(Staff $staff, Appointment $appointment): string
+    {
+        return "frizerino-staff-{$staff->id}-appointment-{$appointment->id}@frizerino.com";
+    }
 
-        return $event;
+    /**
+     * Monotonic SEQUENCE so calendar clients replace updated events.
+     */
+    public function resolveEventSequence(Appointment $appointment): int
+    {
+        if (!$appointment->updated_at) {
+            return 0;
+        }
+
+        if ($appointment->created_at) {
+            return max(0, (int) $appointment->created_at->diffInSeconds($appointment->updated_at));
+        }
+
+        return max(0, (int) $appointment->updated_at->timestamp);
     }
 
     /**

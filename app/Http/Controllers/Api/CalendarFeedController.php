@@ -99,9 +99,25 @@ class CalendarFeedController extends Controller
 
         $icsContent = $calendarFeedService->generateStaffFeedIcs($staff, $appointments);
 
+        $latestUpdatedAt = optional($appointments->max('updated_at'));
+        $etagSource = implode('|', [
+            $staff->id,
+            $staff->calendar_feed_token,
+            $appointments->count(),
+            $latestUpdatedAt?->timestamp ?? 0,
+        ]);
+        $etag = '"' . sha1($etagSource) . '"';
+
+        if (trim((string) request()->header('If-None-Match')) === $etag) {
+            return response('', 304)
+                ->header('ETag', $etag)
+                ->header('Cache-Control', 'private, max-age=60, must-revalidate');
+        }
+
         return response($icsContent, 200)
             ->header('Content-Type', 'text/calendar; charset=utf-8')
             ->header('Content-Disposition', 'inline; filename="frizerino-staff-' . $staff->id . '.ics"')
-            ->header('Cache-Control', 'no-cache, no-store, must-revalidate');
+            ->header('ETag', $etag)
+            ->header('Cache-Control', 'private, max-age=60, must-revalidate');
     }
 }
