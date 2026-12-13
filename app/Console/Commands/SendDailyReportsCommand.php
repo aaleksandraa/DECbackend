@@ -10,6 +10,7 @@ use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Throwable;
 
 class SendDailyReportsCommand extends Command
 {
@@ -29,18 +30,12 @@ class SendDailyReportsCommand extends Command
 
     protected DailyReportService $reportService;
 
-    /**
-     * Create a new command instance.
-     */
     public function __construct(DailyReportService $reportService)
     {
         parent::__construct();
         $this->reportService = $reportService;
     }
 
-    /**
-     * Execute the console command.
-     */
     public function handle(): int
     {
         $this->info('Starting daily report generation...');
@@ -51,20 +46,17 @@ class SendDailyReportsCommand extends Command
         $dryRun = (bool) $this->option('dry-run');
         $salonId = $this->option('salon');
 
-        // Determine date for report
-        $dateInput = $this->option('date');
         // Use TODAY for automatic sending.
-        $date = $dateInput ? Carbon::parse($dateInput, $timezone) : Carbon::today($timezone);
+        $dateInput = $this->option('date');
+        $date = $dateInput ? Carbon::parse($dateInput, $timezone)->startOfDay() : Carbon::today($timezone);
 
         $this->info("Generating reports for: {$date->format('d.m.Y')}");
         $this->info("Current scheduler time: {$now->format('H:i')} ({$timezone})");
 
-        // Get salons with daily reports enabled
         $query = Salon::whereHas('settings', function ($q) {
-            $q->where('daily_report_enabled', true);
+            $q->whereRaw('daily_report_enabled = true');
         })->with(['settings', 'owner']);
 
-        // Filter by specific salon if provided
         if ($salonId) {
             $query->where('id', $salonId);
         }
@@ -73,6 +65,11 @@ class SendDailyReportsCommand extends Command
 
         if ($salons->isEmpty()) {
             $this->warn('No salons found with daily reports enabled.');
+            Log::info('Daily reports: no salons enabled', [
+                'now' => $now->toDateTimeString(),
+                'date' => $date->format('Y-m-d'),
+            ]);
+
             return Command::SUCCESS;
         }
 
@@ -87,10 +84,18 @@ class SendDailyReportsCommand extends Command
 
         if ($salons->isEmpty()) {
             $this->info('No salons are due for daily report at this minute.');
+
             return Command::SUCCESS;
         }
 
         $this->info("Found {$salons->count()} eligible salon(s).");
+        Log::info('Daily reports: eligible salons', [
+            'count' => $salons->count(),
+            'salon_ids' => $salons->pluck('id')->all(),
+            'now' => $now->toDateTimeString(),
+            'date' => $date->format('Y-m-d'),
+            'scheduled_mode' => $isScheduledMode,
+        ]);
 
         $successCount = 0;
         $failureCount = 0;
@@ -98,44 +103,43 @@ class SendDailyReportsCommand extends Command
         $skippedDuplicate = 0;
         $previewCount = 0;
 
-        $progressBar = $this->output->createProgressBar($salons->count());
-        $progressBar->start();
-
         foreach ($salons as $salon) {
             $lockKey = null;
 
             try {
-                // Determine recipient email
-                $recipientEmail = $salon->settings->daily_report_email ?: $salon->owner->email;
+                $recipientEmail = $salon->settings->daily_report_email ?: $salon->owner?->email;
 
                 if (!$recipientEmail) {
-                    $this->newLine();
                     $this->warn("Skipping {$salon->name}: No email address found");
                     $skippedNoEmail++;
-                    $progressBar->advance();
+                    Log::warning('Daily report skipped: no email', [
+                        'salon_id' => $salon->id,
+                        'salon_name' => $salon->name,
+                    ]);
                     continue;
                 }
 
                 if ($dryRun) {
+                    $this->line("DRY-RUN {$salon->name} -> {$recipientEmail}");
                     $previewCount++;
-                    $progressBar->advance();
                     continue;
                 }
 
-                // Prevent duplicate sends per salon/date unless forced.
                 if (!$force) {
                     $lockKey = $this->buildSendLockKey((int) $salon->id, $date);
                     if (!Cache::add($lockKey, $now->timestamp, $this->sendLockTtlSeconds($now))) {
                         $skippedDuplicate++;
-                        $progressBar->advance();
+                        Log::info('Daily report skipped: already sent', [
+                            'salon_id' => $salon->id,
+                            'date' => $date->format('Y-m-d'),
+                        ]);
                         continue;
                     }
                 }
 
-                // Generate report data
                 $reportData = $this->reportService->generateReport($salon, $date);
 
-                // Send email
+                // Send synchronously so daily reports do not depend on the queue worker.
                 Mail::to($recipientEmail)->send(new DailyReportMail($salon, $reportData, $date));
 
                 $successCount++;
@@ -146,15 +150,14 @@ class SendDailyReportsCommand extends Command
                     'recipient' => $recipientEmail,
                     'date' => $date->format('Y-m-d'),
                 ]);
-
-            } catch (\Exception $e) {
+                $this->info("Sent {$salon->name} -> {$recipientEmail}");
+            } catch (Throwable $e) {
                 if ($lockKey) {
                     Cache::forget($lockKey);
                 }
 
                 $failureCount++;
 
-                $this->newLine();
                 $this->error("Failed to send report for {$salon->name}: {$e->getMessage()}");
 
                 Log::error('Daily report failed', [
@@ -164,15 +167,9 @@ class SendDailyReportsCommand extends Command
                     'trace' => $e->getTraceAsString(),
                 ]);
             }
-
-            $progressBar->advance();
         }
 
-        $progressBar->finish();
-        $this->newLine(2);
-
-        // Summary
-        $this->info("Daily report generation completed!");
+        $this->info('Daily report generation completed!');
         $this->table(
             ['Status', 'Count'],
             [
@@ -185,9 +182,13 @@ class SendDailyReportsCommand extends Command
             ]
         );
 
-        return Command::SUCCESS;
+        return $failureCount > 0 ? Command::FAILURE : Command::SUCCESS;
     }
 
+    /**
+     * Salon is due from its configured HH:MM through end of day,
+     * so a missed cron minute can still catch up the same evening.
+     */
     private function isDueForCurrentMinute(Salon $salon, string $currentMinute): bool
     {
         $configuredTime = (string) ($salon->settings?->daily_report_time ?? '');
@@ -195,8 +196,12 @@ class SendDailyReportsCommand extends Command
             return false;
         }
 
-        // Compare HH:MM lexicographically (safe for zero-padded 24h time).
-        return substr($configuredTime, 0, 5) <= $currentMinute;
+        // Normalize possible DB formats: "20:00:00", "20:00", "1970-01-01 20:00:00".
+        if (preg_match('/(\d{2}:\d{2})/', $configuredTime, $matches) !== 1) {
+            return false;
+        }
+
+        return $matches[1] <= $currentMinute;
     }
 
     private function buildSendLockKey(int $salonId, Carbon $date): string
@@ -206,6 +211,6 @@ class SendDailyReportsCommand extends Command
 
     private function sendLockTtlSeconds(Carbon $now): int
     {
-        return max(3600, $now->copy()->endOfDay()->addMinutes(5)->diffInSeconds($now));
+        return max(3600, (int) $now->copy()->endOfDay()->addMinutes(5)->diffInSeconds($now, true));
     }
 }

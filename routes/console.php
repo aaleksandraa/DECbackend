@@ -13,10 +13,8 @@ Artisan::command('inspire', function () {
 Schedule::command('reports:send-daily')
     ->everyMinute()
     ->timezone('Europe/Sarajevo')
-    ->withoutOverlapping()
-    ->onSuccess(function () {
-        \Illuminate\Support\Facades\Log::info('Daily reports sent successfully');
-    })
+    ->name('reports-send-daily')
+    ->withoutOverlapping(10)
     ->onFailure(function () {
         \Illuminate\Support\Facades\Log::error('Daily reports failed to send');
     });
