@@ -237,7 +237,7 @@ class DashboardController extends Controller
 
         // Build cache key
         $analyticsVersion = (int) Cache::get("salon_analytics_version_{$salonId}", 1);
-        $analyticsLogicVersion = 2; // bump when analytics calculation logic changes
+        $analyticsLogicVersion = 3; // bump when analytics calculation logic changes
         $cacheKey = "salon_analytics_l{$analyticsLogicVersion}_{$salonId}_v{$analyticsVersion}_{$period}";
         if ($staffId) {
             $cacheKey .= "_staff_{$staffId}";
@@ -278,6 +278,9 @@ class DashboardController extends Controller
                 $referenceNow
             )->sum('total_price');
             $currentClients = (clone $currentQuery)->distinct('client_id')->count('client_id');
+            $currentCancelled = (clone $currentQuery)->where('status', 'cancelled')->count();
+            $currentNoShow = (clone $currentQuery)->where('status', 'no_show')->count();
+            $avgTicket = $currentCompleted > 0 ? round(((float) $currentRevenue) / $currentCompleted, 2) : 0;
 
             // Previous period stats for comparison
             $previousTotal = $previousQuery->count();
@@ -290,8 +293,7 @@ class DashboardController extends Controller
             $recognizedRevenueCase = Appointment::recognizedRevenueCaseExpression('appointments');
             $recognizedRevenueBindings = Appointment::recognizedRevenueBindings($referenceNow);
 
-            // Top services (with proper joins)
-            $topServices = DB::table('appointments')
+            $serviceRows = DB::table('appointments')
                 ->join('services', 'appointments.service_id', '=', 'services.id')
                 ->where('appointments.salon_id', $salonId)
                 ->whereBetween('appointments.date', [$currentRange['start'], $currentRange['end']])
@@ -305,14 +307,31 @@ class DashboardController extends Controller
                 )
                 ->selectRaw("SUM({$recognizedRevenueCase}) as revenue", $recognizedRevenueBindings)
                 ->groupBy('services.id', 'services.name')
-                ->orderByDesc('bookings')
-                ->limit(5)
+                ->orderByDesc('revenue')
                 ->get();
 
-            // Top staff (only if not filtering by staff)
+            $maxServiceBookings = max(1, (int) $serviceRows->max('bookings'));
+            $services = $serviceRows->map(function ($row) use ($currentRevenue, $maxServiceBookings) {
+                $revenue = (float) $row->revenue;
+                $bookings = (int) $row->bookings;
+
+                return [
+                    'id' => $row->id,
+                    'name' => $row->name,
+                    'bookings' => $bookings,
+                    'revenue' => round($revenue, 2),
+                    'avg_ticket' => $bookings > 0 ? round($revenue / $bookings, 2) : 0,
+                    'percentage' => $maxServiceBookings > 0 ? round(($bookings / $maxServiceBookings) * 100) : 0,
+                    'revenue_share' => $currentRevenue > 0 ? round(($revenue / (float) $currentRevenue) * 100) : 0,
+                ];
+            })->values();
+
+            $topServices = $services->take(5)->values();
+
+            $staffRows = [];
             $topStaff = [];
             if (!$staffId) {
-                $topStaff = DB::table('appointments')
+                $staffRows = DB::table('appointments')
                     ->join('staff', 'appointments.staff_id', '=', 'staff.id')
                     ->where('appointments.salon_id', $salonId)
                     ->whereBetween('appointments.date', [$currentRange['start'], $currentRange['end']])
@@ -324,9 +343,98 @@ class DashboardController extends Controller
                     )
                     ->selectRaw("SUM({$recognizedRevenueCase}) as revenue", $recognizedRevenueBindings)
                     ->groupBy('staff.id', 'staff.name', 'staff.rating')
-                    ->orderByDesc('bookings')
-                    ->limit(5)
+                    ->orderByDesc('revenue')
                     ->get();
+
+                $maxStaffBookings = max(1, (int) collect($staffRows)->max('bookings'));
+                $staffRows = collect($staffRows)->map(function ($row) use ($currentRevenue, $maxStaffBookings) {
+                    $revenue = (float) $row->revenue;
+                    $bookings = (int) $row->bookings;
+
+                    return [
+                        'id' => $row->id,
+                        'name' => $row->name,
+                        'rating' => $row->rating,
+                        'bookings' => $bookings,
+                        'revenue' => round($revenue, 2),
+                        'avg_ticket' => $bookings > 0 ? round($revenue / $bookings, 2) : 0,
+                        'percentage' => $maxStaffBookings > 0 ? round(($bookings / $maxStaffBookings) * 100) : 0,
+                        'revenue_share' => $currentRevenue > 0 ? round(($revenue / (float) $currentRevenue) * 100) : 0,
+                    ];
+                })->values();
+
+                $topStaff = $staffRows->take(5)->values();
+            }
+
+            $serviceStaffRows = DB::table('appointments')
+                ->join('services', 'appointments.service_id', '=', 'services.id')
+                ->join('staff', 'appointments.staff_id', '=', 'staff.id')
+                ->where('appointments.salon_id', $salonId)
+                ->whereBetween('appointments.date', [$currentRange['start'], $currentRange['end']])
+                ->when($staffId, function ($query) use ($staffId) {
+                    return $query->where('appointments.staff_id', $staffId);
+                })
+                ->select(
+                    'services.id as service_id',
+                    'services.name as service_name',
+                    'staff.id as staff_id',
+                    'staff.name as staff_name',
+                    DB::raw('COUNT(*) as bookings'),
+                )
+                ->selectRaw("SUM({$recognizedRevenueCase}) as revenue", $recognizedRevenueBindings)
+                ->groupBy('services.id', 'services.name', 'staff.id', 'staff.name')
+                ->orderBy('services.name')
+                ->orderByDesc('revenue')
+                ->get()
+                ->map(function ($row) {
+                    $bookings = (int) $row->bookings;
+                    $revenue = (float) $row->revenue;
+
+                    return [
+                        'service_id' => $row->service_id,
+                        'service_name' => $row->service_name,
+                        'staff_id' => $row->staff_id,
+                        'staff_name' => $row->staff_name,
+                        'bookings' => $bookings,
+                        'revenue' => round($revenue, 2),
+                        'avg_ticket' => $bookings > 0 ? round($revenue / $bookings, 2) : 0,
+                    ];
+                })
+                ->values();
+
+            $weekdayLabels = [
+                1 => 'Ponedjeljak',
+                2 => 'Utorak',
+                3 => 'Srijeda',
+                4 => 'Četvrtak',
+                5 => 'Petak',
+                6 => 'Subota',
+                0 => 'Nedjelja',
+            ];
+            $weekdayRaw = DB::table('appointments')
+                ->where('salon_id', $salonId)
+                ->whereBetween('date', [$currentRange['start'], $currentRange['end']])
+                ->when($staffId, function ($query) use ($staffId) {
+                    return $query->where('staff_id', $staffId);
+                })
+                ->selectRaw('EXTRACT(DOW FROM appointments.date)::int as dow, COUNT(*) as bookings')
+                ->selectRaw("SUM({$recognizedRevenueCase}) as revenue", $recognizedRevenueBindings)
+                ->groupByRaw('EXTRACT(DOW FROM appointments.date)::int')
+                ->get()
+                ->keyBy(fn ($row) => (int) $row->dow);
+
+            $weekdays = [];
+            foreach ([1, 2, 3, 4, 5, 6, 0] as $dow) {
+                $row = $weekdayRaw->get($dow);
+                $bookings = (int) ($row->bookings ?? 0);
+                $revenue = (float) ($row->revenue ?? 0);
+                $weekdays[] = [
+                    'dow' => $dow,
+                    'label' => $weekdayLabels[$dow],
+                    'bookings' => $bookings,
+                    'revenue' => round($revenue, 2),
+                    'percentage' => $currentTotal > 0 ? round(($bookings / $currentTotal) * 100) : 0,
+                ];
             }
 
             // Time slot analysis (9 AM to 7 PM)
@@ -359,8 +467,11 @@ class DashboardController extends Controller
                 'stats' => [
                     'total_appointments' => $currentTotal,
                     'completed_appointments' => $currentCompleted,
+                    'cancelled_appointments' => $currentCancelled,
+                    'no_show_appointments' => $currentNoShow,
                     'total_revenue' => (float) $currentRevenue,
                     'unique_clients' => $currentClients,
+                    'avg_ticket' => $avgTicket,
                     'completion_rate' => $currentTotal > 0 ? round(($currentCompleted / $currentTotal) * 100) : 0
                 ],
                 'comparison' => [
@@ -369,7 +480,11 @@ class DashboardController extends Controller
                     'clients_change' => $this->calculatePercentageChange($currentClients, $previousClients)
                 ],
                 'top_services' => $topServices,
+                'services' => $services,
                 'top_staff' => $topStaff,
+                'staff' => $staffRows,
+                'service_staff' => $serviceStaffRows,
+                'weekdays' => $weekdays,
                 'time_slots' => $timeSlots
             ];
         });
@@ -385,6 +500,54 @@ class DashboardController extends Controller
         $now = Carbon::now(config('app.business_timezone', 'Europe/Sarajevo'));
 
         switch ($period) {
+            case 'today':
+                $start = $now->copy()->startOfDay();
+                $end = $now->copy()->endOfDay();
+                $previousStart = $start->copy()->subDay()->startOfDay();
+                $previousEnd = $start->copy()->subDay()->endOfDay();
+                $label = 'Danas';
+                break;
+
+            case 'yesterday':
+                $start = $now->copy()->subDay()->startOfDay();
+                $end = $now->copy()->subDay()->endOfDay();
+                $previousStart = $start->copy()->subDay()->startOfDay();
+                $previousEnd = $start->copy()->subDay()->endOfDay();
+                $label = 'Jučer';
+                break;
+
+            case 'this_week':
+                $start = $now->copy()->startOfWeek(Carbon::MONDAY);
+                $end = $now->copy()->endOfWeek(Carbon::SUNDAY);
+                $previousStart = $start->copy()->subWeek()->startOfWeek(Carbon::MONDAY);
+                $previousEnd = $start->copy()->subWeek()->endOfWeek(Carbon::SUNDAY);
+                $label = 'Ova sedmica';
+                break;
+
+            case 'last_week':
+                $start = $now->copy()->subWeek()->startOfWeek(Carbon::MONDAY);
+                $end = $now->copy()->subWeek()->endOfWeek(Carbon::SUNDAY);
+                $previousStart = $start->copy()->subWeek()->startOfWeek(Carbon::MONDAY);
+                $previousEnd = $start->copy()->subWeek()->endOfWeek(Carbon::SUNDAY);
+                $label = 'Prošla sedmica';
+                break;
+
+            case 'last_7_days':
+                $start = $now->copy()->subDays(6)->startOfDay();
+                $end = $now->copy()->endOfDay();
+                $previousEnd = $start->copy()->subDay()->endOfDay();
+                $previousStart = $previousEnd->copy()->subDays(6)->startOfDay();
+                $label = 'Zadnjih 7 dana';
+                break;
+
+            case 'last_30_days':
+                $start = $now->copy()->subDays(29)->startOfDay();
+                $end = $now->copy()->endOfDay();
+                $previousEnd = $start->copy()->subDay()->endOfDay();
+                $previousStart = $previousEnd->copy()->subDays(29)->startOfDay();
+                $label = 'Zadnjih 30 dana';
+                break;
+
             case 'this_month':
                 $start = $now->copy()->startOfMonth();
                 $end = $now->copy()->endOfMonth();
